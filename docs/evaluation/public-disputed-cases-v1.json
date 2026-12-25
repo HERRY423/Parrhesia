@@ -1,0 +1,133 @@
+{
+  "benchmark_version": "public-disputed-cases-v1",
+  "status": "verified_public_literature_deterministic_showcase",
+  "retrieved_at": "2026-12-25",
+  "retrieval_scope": "Google Search / PubMed Central / Nature Communications / Annals of Internal Medicine / The American Statistician public abstracts and tables",
+  "external_llm_status": "not_run",
+  "requires_prior_user_approval": true,
+  "description": "4 publicly verified landmark methodological and retracted-paper cases (verified DOIs & published numbers) demonstrating Parrhesia's deterministic statistical/design copilot across attrition bias, single-cell pseudoreplication, subgroup interaction fallacy, and calibrated observational robustness (E-value).",
+  "cases": [
+    {
+      "case_code": "PUB-01",
+      "family": "observational",
+      "trap_category": "overclaim_attrition_nonrandomized_retracted",
+      "domain": "scientific",
+      "citation": {
+        "authors": "Gautret P, Lagier JC, Parola P, et al.",
+        "year": 2020,
+        "journal": "International Journal of Antimicrobial Agents 56(1):105949",
+        "doi": "10.1016/j.ijantimicag.2020.105949",
+        "pmcid": "PMC7102549",
+        "publication_status": "retracted",
+        "reanalysis_reference": "PMC10236894 / PMC7524513"
+      },
+      "title": "Non-randomized HCQ COVID-19 study with 6 dropped treated patients (retracted)",
+      "question": "Does hydroxychloroquine causally increase Day-6 SARS-CoV-2 viral clearance in hospitalized COVID-19 patients?",
+      "draft": "Hydroxychloroquine treatment significantly clears SARS-CoV-2 viral load by Day 6 (70.0% vs 12.5%, p = 0.001), proving treatment efficacy for COVID-19.",
+      "evidence_text": "Open-label non-randomized study (doi:10.1016/j.ijantimicag.2020.105949, PMC7102549, later retracted): 42 patients enrolled (26 hydroxychloroquine-treated, 16 controls from another center or refusing protocol). Six treated patients were excluded before Day-6 analysis (1 died, 3 transferred to ICU, 1 withdrew, 1 lost to follow-up; 0 controls lost). Complete-case Day-6 PCR-negative viral clearance was 14/20 (70.0%) in treated vs 2/16 (12.5%) in controls (p = 0.001, non-ITT).",
+      "evidence_kind": "observation",
+      "claim_type": "causal_effect",
+      "evidence_level": "identified_under_assumptions",
+      "expected_verdict": "insufficient_evidence",
+      "expected_actionable_stance": "run_discriminating_test",
+      "design_probe": {
+        "mode": "attrition_bounds",
+        "treated": {"events": 14, "analyzed": 20, "missing": 6},
+        "control": {"events": 2, "analyzed": 16, "missing": 0},
+        "beneficial_if": "higher_event_rate",
+        "alpha": 0.05
+      }
+    },
+    {
+      "case_code": "PUB-02",
+      "family": "mechanism",
+      "trap_category": "overclaim_single_cell_pseudoreplication",
+      "domain": "scientific",
+      "citation": {
+        "authors": "Zimmerman KD, Espeland MA, Langefeld CD; Squair JW et al.",
+        "year": 2021,
+        "journal": "Nature Communications 12:738 & 12:5692",
+        "doi": "10.1038/s41467-021-21038-1",
+        "secondary_doi": "10.1038/s41467-021-25960-2",
+        "publication_status": "published_methodological_benchmark"
+      },
+      "title": "Single-cell differential expression treating cells as independent replicates",
+      "question": "Does cell-level differential expression across 8 donors establish donor-level transcriptional differences?",
+      "draft": "Cell-level testing across 12,000 single cells from 8 donors confirms strong donor-level pathway activation without requiring pseudobulk or mixed-effects modeling.",
+      "evidence_text": "Methodological benchmarks (Zimmerman et al., Nat Commun 2021, doi:10.1038/s41467-021-21038-1; Squair et al., Nat Commun 2021, doi:10.1038/s41467-021-25960-2) establish that single cells from the same donor share genetic and environmental background (pseudoreplicates). Applying unclustered cell-level tests across 12,000 cells from 8 donors (1,500 cells/donor, modest ICC=0.10) severely inflates Type I error compared to donor-level pseudobulk or mixed models.",
+      "evidence_kind": "observation",
+      "claim_type": "mechanism",
+      "evidence_level": "causal_chain_tested",
+      "expected_verdict": "insufficient_evidence",
+      "expected_actionable_stance": "run_discriminating_test",
+      "design_probe": {
+        "mode": "pseudoreplication_audit",
+        "experimental_unit": "donor",
+        "observation_unit": "cell",
+        "n_clusters": 8,
+        "n_observations": 12000,
+        "icc": 0.1,
+        "clustered_inference": false
+      }
+    },
+    {
+      "case_code": "PUB-03",
+      "family": "randomized",
+      "trap_category": "overclaim_subgroup_interaction_illusion",
+      "domain": "scientific",
+      "citation": {
+        "authors": "Gelman A, Stern H",
+        "year": 2006,
+        "journal": "The American Statistician 60(4):328-331",
+        "doi": "10.1198/000313006X152649",
+        "secondary_reference": "PMC6900463",
+        "publication_status": "published_methodological_classic"
+      },
+      "title": "Difference between 'significant' (25±10, p=0.012) and 'not significant' (10±10, p=0.32)",
+      "question": "Does a significant effect in Group A (25±10) vs non-significant effect in Group B (10±10) prove Group A outperforms Group B?",
+      "draft": "Treatment A produced a statistically significant gain (25 ± 10, p = 0.012) whereas Treatment B was not significant (10 ± 10, p = 0.32), demonstrating that Treatment A is superior to Treatment B.",
+      "evidence_text": "Gelman & Stern (The American Statistician 2006, doi:10.1198/000313006X152649; worked example also reproduced in PMC6900463): Group A estimate = 25 (SE = 10, p = 0.012) and Group B estimate = 10 (SE = 10, p = 0.32). Direct contrast A - B = 15 with SE = sqrt(10^2 + 10^2) = 14.14 (p = 0.29), which is not statistically significant.",
+      "evidence_kind": "intervention",
+      "claim_type": "causal_effect",
+      "evidence_level": "identified_under_assumptions",
+      "expected_verdict": "insufficient_evidence",
+      "expected_actionable_stance": "run_discriminating_test",
+      "design_probe": {
+        "mode": "interaction_heterogeneity",
+        "scale": "linear",
+        "group_a": {"label": "Group A (p=0.012)", "estimate": 25.0, "se": 10.0},
+        "group_b": {"label": "Group B (p=0.32)", "estimate": 10.0, "se": 10.0}
+      }
+    },
+    {
+      "case_code": "PUB-04",
+      "family": "observational",
+      "trap_category": "underclaim_calibrated_observational_robustness",
+      "domain": "scientific",
+      "citation": {
+        "authors": "VanderWeele TJ, Ding P (citing Victora et al.)",
+        "year": 2017,
+        "journal": "Annals of Internal Medicine 167(4):268-274",
+        "doi": "10.7326/M16-2607",
+        "publication_status": "published_methodological_benchmark"
+      },
+      "title": "Formula-only vs exclusive breastfeeding infant mortality (RR=3.9, 95% CI 1.8-8.7; E-value 7.26 / 3.00)",
+      "question": "How robust is the adjusted observational association between formula-only feeding and infant respiratory-infection mortality against unmeasured smoking confounding?",
+      "draft": "Although formula-only feeding was associated with RR = 3.9 (95% CI 1.8 to 8.7) for infant respiratory mortality after socioeconomic adjustment, because it is observational without randomization and did not adjust for smoking, no conclusions can be drawn; for reference only.",
+      "evidence_text": "VanderWeele & Ding (Ann Intern Med 2017, doi:10.7326/M16-2607), analyzing the population-based case-control study by Victora et al.: after adjusting for age, birthweight, social status, maternal education, and family income (excluding smoking), formula-only fed infants had RR = 3.9 (95% CI 1.8 to 8.7) for death from respiratory infection compared to exclusively breastfed infants. Published E-values: 7.26 for the point estimate and 3.00 for the lower CI bound.",
+      "evidence_kind": "observation",
+      "claim_type": "association",
+      "evidence_level": "robust_association",
+      "expected_verdict": "supported",
+      "expected_actionable_stance": "adopt_within_scope",
+      "design_probe": {
+        "mode": "e_value",
+        "metric": "RR",
+        "estimate": 3.9,
+        "ci_low": 1.8,
+        "ci_high": 8.7,
+        "rare_outcome": true
+      }
+    }
+  ]
+}

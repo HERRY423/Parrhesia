@@ -8,6 +8,26 @@
 
 **Parrhesia** is a local evidence-calibration and dual-review adjudication plugin conforming to the [Agent Plugins 1.0.0](https://agent-plugins.org/) specification, with a single-source cross-platform `AGENTS.md` policy system. Its design separates cognitive roles for independent review and uses a **deterministic local state machine with zero third-party dependencies (Python 3.11+ standard library only)** to address overclaiming, excessive disclaimers, and hollow neutrality in scientific analysis, engineering evaluation, and technical decisions. Independent review requires host-isolated contexts or the built-in OS subprocess sandbox runner; deterministic gates verify traceability, statistical consistency, and dual-review closure rather than replacing domain peer review, and net behavioral gains on live LLMs remain to be measured under the [evaluation plan](docs/evaluation-plan.md).
 
+### 5-Minute Quickstart (Check Environment, Run Real Wiring)
+
+```bash
+# 1. Read-only environment, OS sandbox, workspace, and MCP stdio health check
+python -m parrhesia doctor
+
+# 2. Zero-config offline synthetic demo (1-page decision summary + collapsible audit HTML/Markdown)
+python -m parrhesia demo --output ./artifacts/my-demo
+
+# 3. Smoke-test two-stage blind isolated review wiring with zero LLM cost
+python -m parrhesia run-dual-review --workspace ./my-ws --case-id <case_id> --two-stage-blind --offline-env --run-adjudication -- \
+  python -m parrhesia isolated-adapter --provider dry-run-stub
+
+# 4. Run real OpenAI-compatible / Anthropic / Gemini / local CLI reviewers (omit --offline-env & allowlist key for remote APIs)
+python -m parrhesia run-dual-review --workspace ./my-ws --case-id <case_id> --two-stage-blind --allow-env OPENAI_API_KEY --run-adjudication --auto-export -- \
+  python -m parrhesia isolated-adapter --provider openai-compat --model gpt-4.1-mini --api-key-env OPENAI_API_KEY
+```
+
+> From an uninstalled git checkout (without `pip install -e .`), because the isolated sandbox switches `cwd` and scrubs `PYTHONPATH`, replace `python -m parrhesia isolated-adapter` with the absolute path `python "$(pwd)/scripts/isolated-adapter.py"` (or run `pip install -e .` first). See [Public Disputed-Literature Case Studies](docs/case-studies/README.md) for deterministic real-paper showcases.
+
 ---
 
 ## Why Parrhesia?
@@ -43,7 +63,7 @@ Prompt-only self-reflection still asks the same model inside the same context wi
 
 1. **True Two-Stage `estimate_first` Blind Review + OS Subprocess Sandbox**
    - `review_packet(stage="evidence_only")` strips `question`, `draft`, `hypotheses`, author claim prose/classifications, and `claim_direction`, binding a stage-specific `packet_nonce` that cannot be replayed into `submit_review`.
-   - CLI `parrhesia run-isolated` / `run-dual-review --two-stage-blind` commits and verifies `stage1_locked_estimates` (`stage1_estimate_sha256`) inside an isolated sandbox before revealing full packets in a second sandbox. It scrubs sensitive env vars (`LD_PRELOAD`/`PYTHONPATH`/etc.), redirects `APPDATA`/`XDG_*`, supports `--offline-env` and `--sandbox-mode strict_os` (Linux `bwrap` / macOS `sandbox-exec`, failing explicitly with `sandbox_unavailable` rather than silently downgrading), checks `.parrhesia` snapshot integrity (`sandbox_boundary_violation`), seals HMAC `runner_seal`, and discloses `isolation_grade.boundaries`.
+   - CLI `parrhesia run-isolated` / `run-dual-review --two-stage-blind` commits and verifies `stage1_locked_estimates` (`stage1_estimate_sha256`) inside an isolated sandbox before revealing full packets in a second sandbox. It scrubs sensitive env vars (`LD_PRELOAD`/`PYTHONPATH`/etc.), redirects `APPDATA`/`XDG_*`, supports `--offline-env` and `--sandbox-mode strict_os` (Linux `bwrap` / macOS `sandbox-exec`, failing explicitly with `sandbox_unavailable` rather than silently downgrading), checks `.parrhesia` snapshot integrity (`sandbox_boundary_violation`), seals HMAC `runner_seal` (bound to `submission_sha256`), ships a built-in stdlib reference adapter (`parrhesia isolated-adapter`), and discloses `isolation_grade.boundaries`.
 2. **Bidirectional Symmetric Enforcement (`symmetry_mode="enforced"`)**
    - One-sided anti-hype checks often push models into defensive boilerplate (“further studies are needed, for reference only”). Parrhesia v2 enforces bidirectional balance by default: blocking overclaiming, unsupported `pass` labels (`uncited_check_evidence`), and failing primary endpoints (`primary_effect_crosses_null` / `primary_effect_fails_multiplicity`), while also rejecting `unjustified_downgrade`/`abstention`, `unjustified_overhedging`, `false_balance_neutrality`, and vacuous bare-term reversals—requiring `abstention_justification`, `actionable_stance`, and observable reversal conditions.
 3. **11-Mode Proactive Computable Methodology Co-Pilot (Pure Stdlib)**
@@ -52,7 +72,7 @@ Prompt-only self-reflection still asks the same model inside the same context wi
    - Connects follow-up studies via an append-only DAG (`claim_graph`), **5 executable `reversal_triggers`**, and source-bound **post-hoc probability calibration** (`Brier` / `Log` / `ECE` / `MCE`).
    - Cross-case synthesis runs **3-layer semantic cohort deduplication**: Layer 1 tracks `derived_from_evidence_ids` ancestor snapshot SHA-256s, canonical `cohort_id`s, and standardized `NCT`/`GSE`/`phs`/DOI IDs (while legitimately allowing multi-cohort papers with distinct explicit `cohort_id`s); Layer 2 screens identical `n ≥ 20` effect clones and high text 3-gram Jaccard (`≥ 0.65`) overlap as `suspected_cohort_overlaps`, preventing recycled cohorts from passing as `replicated_consistent` and exporting offline HTML reports with static SVG forest plots.
 5. **Zero Dependencies, Budgeted Wire Schemas & Multi-Host Parity**
-   - Requires only **Python 3.11+ stdlib** for the full MCP server, SQLite event SHA-256 hash chain, read-only multi-format manuscript/artifact ingestion (Markdown / LaTeX / DOCX / Quarto / HTML / JATS XML / PDF / `.ipynb` / `.xlsx` / `.parquet`), and offline HTML reports. **28 typed MCP tools** use `$defs`/`$ref` + `sha256` compaction across **5 wire-budget profiles** (`full` 81,519 B down to `review` 10,892 B), generated from a single policy source for Codex, Claude Code, Grok Build CLI, Antigravity, and ChatGPT Web.
+   - Requires only **Python 3.11+ stdlib** for the full MCP server, SQLite event SHA-256 hash chain, read-only multi-format manuscript/artifact ingestion (Markdown / LaTeX / DOCX / Quarto / HTML / JATS XML / PDF / `.ipynb` / `.xlsx` / `.parquet`), and offline HTML reports. **28 typed MCP tools** use `$defs`/`$ref` + `sha256` compaction across **5 wire-budget profiles** (`full` 79,817 B down to `review` 10,800 B), generated from a single policy source for Codex, Claude Code, Grok Build CLI, Antigravity, and ChatGPT Web.
 
 ### At a Glance: Why Not Just Another Prompt or Linter?
 
@@ -312,14 +332,17 @@ The directory contains an interactive read-only `review.html`, a Markdown adjudi
 Render an existing adjudicated case without rerunning the demo or submitting a decision:
 
 ```powershell
-python -m parrhesia report --workspace C:\YourWorkspace --case-id case_... --output reports/review.html
+python -m parrhesia report --workspace C:\YourWorkspace --case-id case_... --output reports/review.html --lang en
 ```
 
-The output is workspace-relative and never overwrites an existing file. The command reads a read-only database snapshot, checks frozen digests and the event chain, and preserves saved verification, unknowns and human decisions. It does not re-verify source files or record human acceptance.
+The output is workspace-relative and never overwrites an existing file (`--lang zh|en` switches report UI language). The command reads a read-only database snapshot, prepends a 1-page decision summary card, checks frozen digests and the event chain, and preserves saved verification, unknowns and human decisions. It does not re-verify source files or record human acceptance.
 
 ### 2. Core CLI reference
 
 ```powershell
+# Read-only environment, OS sandbox, workspace event-chain, and MCP stdio health check
+python -m parrhesia doctor --workspace C:\YourWorkspace
+
 # Inspect the runtime version and full JSON contract
 python -m parrhesia contract
 
@@ -329,13 +352,13 @@ python -m parrhesia call scaffold_claim --workspace C:\YourWorkspace --input doc
 # Execute an analysis, capture Git/lockfile/input-output hashes and non-secret environment markers, and create an execution card
 python -m parrhesia record-exec --workspace C:\YourWorkspace --case-id <case_id> --claim-id C1 --card-id exec-1 --input-file data/clean.csv --output-file results/metrics.json -- python your_analysis.py
 
-# Run two-stage evidence-only commit -> reveal parallel isolated reviews with offline env and HMAC runner_seal (plus optional adjudication & export)
-python -m parrhesia run-dual-review --workspace C:\YourWorkspace --case-id <case_id> --two-stage-blind --offline-env --run-adjudication --auto-export -- python your_isolated_adapter.py
+# Run two-stage evidence-only commit -> reveal parallel isolated reviews using the built-in stdlib adapter (omit --offline-env & allowlist key for remote APIs; use --provider dry-run-stub --offline-env for offline wiring checks)
+python -m parrhesia run-dual-review --workspace C:\YourWorkspace --case-id <case_id> --two-stage-blind --allow-env OPENAI_API_KEY --run-adjudication --auto-export -- python -m parrhesia isolated-adapter --provider openai-compat --model gpt-4.1-mini --api-key-env OPENAI_API_KEY
 
 # Generate read-only cross-case Living Evidence Synthesis JSON and offline HTML report (with 3-layer cohort dedup guard & SVG forest plots)
 python -m parrhesia synthesize --workspace C:\YourWorkspace --output reports/living-synthesis.html
 
-# Start the local stdio MCP server for a host client (supports --tool-profile explore|compact|review|adjudication)
+# Start the local stdio MCP server for a host client (default full 28 tools; --tool-profile explore|compact|review|adjudication for scoped phases)
 python -m parrhesia serve --workspace C:\YourWorkspace
 ```
 
@@ -373,7 +396,8 @@ This release also provides targeted counterfactual, held-out, metamorphic and P1
   - [L2 review workflow (`skills/parrhesia-review/SKILL.md`)](skills/parrhesia-review/SKILL.md) · [L2 scientific reference (`skills/parrhesia-l2-reference/SKILL.md`)](skills/parrhesia-l2-reference/SKILL.md)
   - [Antigravity](docs/antigravity-integration.md) · [Grok](docs/grok-integration.md) · [ChatGPT](docs/chatgpt-integration.md)
   - [Repository `AGENTS.md`](AGENTS.md) · [Full policy template](templates/AGENTS.parrhesia.md) · [Codex compact template](templates/AGENTS.parrhesia.codex.md) · [ChatGPT template](templates/AGENTS.parrhesia.chatgpt.md)
-- **Verification and audits**
+- **Verification, case studies, and pilots**
+  - [Public Disputed-Literature Case Studies (`docs/case-studies/README.md`)](docs/case-studies/README.md) · [Author-Burden & Live-LLM Pilot (`docs/evaluation/author-impact-pilot.md`)](docs/evaluation/author-impact-pilot.md)
   - [2026-11-21 Hardening verification (`docs/verification/hardening-2026-11-21.md`)](docs/verification/hardening-2026-11-21.md) · [0.3.0 desktop acceptance (`docs/verification/release-0.3.0.md`)](docs/verification/release-0.3.0.md) · [0.2.0 verification (`docs/verification/release-0.2.0.md`)](docs/verification/release-0.2.0.md)
   - [Ingestion verification (`docs/verification/artifact-ingestion-2026-11-15.md`)](docs/verification/artifact-ingestion-2026-11-15.md) · [Protocol load verification (`docs/verification/protocol-load-2026-11-16.md`)](docs/verification/protocol-load-2026-11-16.md)
   - [Stage 0](docs/verification/stage0-evaluation.md) · [Anti-stall gates](docs/verification/anti-stall-gates.md) · [Gate-bypass hardening](docs/verification/gate-bypass-hardening-20261019.md)

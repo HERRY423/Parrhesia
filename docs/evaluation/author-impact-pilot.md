@@ -57,7 +57,7 @@ python -X utf8 scripts/prepare-impact-pilot.py summarize --plan review/my-author
 
 使用 `--benchmark` 绑定材料时，已完成观测的 `material_sha256` 必须与分配一致。加载材料前失败的记录可以保留未知材料指纹，仍计入对应失败状态。摘要匹配校验报告与分配相符，实际送达内容仍应由宿主回执核对。
 
-开始外部调用前须恢复历史费用记录，核对实际模型路由及可执行费用上限。过去 Claude CLI 的预算停止参数曾超额，因此不能把该参数或本地记录当作硬上限。这里的工具没有模型执行入口；材料、授权、费用控制未就绪时只保留准备状态。
+开始外部调用前须恢复历史费用记录，核对实际模型路由及可执行费用上限。过去 Claude CLI 的预算停止参数曾超额，因此不能把该参数或本地记录当作硬上限。获准执行时，可使用 `scripts/run-impact-pilot.py` 对已水合的试评计划（如 `docs/evaluation/realistic-science-pilot-v1.json` 或 `docs/evaluation/public-disputed-cases-v1.json`）在持久化费用账本（`budget-ledger.json`，默认单次 ≤ `$0.10`、累计 ≤ `$1.00`，未提供单价直接中止）下执行四组试评并自动导出脱敏盲评包（`blinded-packets/` + 独立 `blind-key.json`）；`prepare-impact-pilot.py summarize` 会据盲评观测自动输出 `decision_gate` 判定（如 `advance_full_l2_with_prefill`、`converge_to_single_context_copilot_and_reserve_l2`、`converge_to_compact_rules_and_stat_cli` 或 `halt_serious_error_increase`）。本地 CLI/MCP 宿主基线体检使用 `scripts/check-host-acceptance.py`。材料、授权、费用控制未就绪时，仅保留准备状态与 `--provider dry-run-stub` 零付费链路验通（显式标为 `external_llm_status="not_run"`）。
 
 ## 停止与收敛
 

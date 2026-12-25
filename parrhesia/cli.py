@@ -451,10 +451,26 @@ def main(argv: list[str] | None = None) -> int:
     call.add_argument("--workspace", type=Path, required=True)
     call.add_argument("--input", type=Path)
     commands.add_parser("contract", help="Print the workflow contract")
+    doc_cmd = commands.add_parser("doctor", help="Run read-only environment, OS sandbox, workspace, and MCP stdio diagnostics")
+    doc_cmd.add_argument("--workspace", type=Path, default=None, help="Optional workspace directory to inspect read-only")
+    doc_cmd.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output instead of human-readable text")
+    doc_cmd.add_argument("--strict", action="store_true", help="Exit nonzero on warnings as well as failures")
+    doc_cmd.add_argument("--skip-mcp", action="store_true", help="Skip spawning the MCP stdio handshake probe")
+    iso_ad = commands.add_parser("isolated-adapter", help="Built-in stdlib reference adapter for run-isolated / run-dual-review")
+    iso_ad.add_argument("--provider", choices=("openai-compat", "anthropic", "gemini", "cli", "dry-run-stub"), required=True)
+    iso_ad.add_argument("--model", default=None)
+    iso_ad.add_argument("--base-url", default=None)
+    iso_ad.add_argument("--api-key-env", default=None)
+    iso_ad.add_argument("--cli-cmd", default=None)
+    iso_ad.add_argument("--context-prefix", default="parrhesia-adapter")
+    iso_ad.add_argument("--timeout", type=float, default=90.0)
+    iso_ad.add_argument("--max-tokens", type=int, default=4096)
+    iso_ad.add_argument("--temperature", type=float, default=0.0)
     report = commands.add_parser("report", help="Render an existing adjudicated case to offline HTML without changing it")
     report.add_argument("--workspace", type=Path, required=True)
     report.add_argument("--case-id", required=True)
     report.add_argument("--output", required=True, help="New workspace-relative .html path; existing files are never overwritten")
+    report.add_argument("--lang", choices=("zh", "en"), default="zh", help="Report UI language ('zh' or 'en')")
     demo = commands.add_parser("demo", help="Create an isolated, explicitly synthetic end-to-end demonstration")
     demo.add_argument("--output", type=Path, required=True)
     rec = commands.add_parser("record-exec", help="Execute a command, capture log evidence, and emit an execution card")
@@ -489,12 +505,36 @@ def main(argv: list[str] | None = None) -> int:
             from .server import contract_text
             sys.stdout.buffer.write(contract_text().encode("utf-8"))
             return 0
+        if args.command == "doctor":
+            from .doctor import format_doctor_text, run_doctor
+            doc_res = run_doctor(args.workspace, check_mcp=not args.skip_mcp)
+            if args.as_json:
+                sys.stdout.buffer.write((json.dumps(doc_res, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8"))
+            else:
+                sys.stdout.buffer.write(format_doctor_text(doc_res).encode("utf-8"))
+            if doc_res["status"] == "fail" or (args.strict and doc_res["status"] != "ok"):
+                return 1
+            return 0
+        if args.command == "isolated-adapter":
+            from .isolated_adapter import run_isolated_adapter
+            adapter_argv = ["--provider", args.provider, "--context-prefix", args.context_prefix,
+                            "--timeout", str(args.timeout), "--max-tokens", str(args.max_tokens),
+                            "--temperature", str(args.temperature)]
+            if args.model is not None:
+                adapter_argv.extend(["--model", args.model])
+            if args.base_url is not None:
+                adapter_argv.extend(["--base-url", args.base_url])
+            if args.api_key_env is not None:
+                adapter_argv.extend(["--api-key-env", args.api_key_env])
+            if args.cli_cmd is not None:
+                adapter_argv.extend(["--cli-cmd", args.cli_cmd])
+            return run_isolated_adapter(adapter_argv)
         if args.command == "demo":
             from .demo import run_demo
             result = run_demo(args.output)
         elif args.command == "report":
             from .report import render_case_report
-            result = render_case_report(args.workspace, args.case_id, args.output)
+            result = render_case_report(args.workspace, args.case_id, args.output, lang=args.lang)
         elif args.command == "record-exec":
             result = _record_exec(args)
         elif args.command == "isolate-packet":

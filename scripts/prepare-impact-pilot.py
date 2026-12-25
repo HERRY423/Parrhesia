@@ -50,9 +50,13 @@ def prepare(output: Path, cases: int = 12, seed: int = 20261117, benchmark: Path
                        "stop at frozen case/time/token/cost caps; retain failures and cancellations", "no sample extension after viewing outcomes"],
         "decision_thresholds": (
             {"quality_noninferiority_margin": -0.05, "minimum_active_time_reduction_seconds": 30,
-             "maximum_serious_error_increase": 0.0, "maximum_false_abstention_increase": 0.05}
+             "maximum_serious_error_increase": 0.0, "maximum_false_abstention_increase": 0.05,
+             "min_e_vs_s_quality_gain_pp": 5.0, "max_e_vs_s_time_ratio": 2.0,
+             "min_s_vs_b_quality_gain_pp": 0.0}
             if benchmark_cases
-            else {"quality_noninferiority_margin": None, "minimum_active_time_reduction_seconds": None, "maximum_serious_error_increase": None}
+            else {"quality_noninferiority_margin": None, "minimum_active_time_reduction_seconds": None,
+                  "maximum_serious_error_increase": None, "min_e_vs_s_quality_gain_pp": None,
+                  "max_e_vs_s_time_ratio": None, "min_s_vs_b_quality_gain_pp": None}
         ),
         "readiness": {
             "materials": f"hydrated:{benchmark.name} ({benchmark_sha[:12]})" if benchmark_cases else "not_selected",
@@ -179,10 +183,86 @@ def summarize(plan: Path, observations: Path | None = None) -> dict:
                                         "observed_sum": sum(known) if known else None,
                                         "observed_mean": statistics.mean(known) if known else None}
     observed_runs = sum(row["status"] != "not_run" for row in rows)
+    thresholds = protocol.get("decision_thresholds") or {}
+    decision_gate = _evaluate_decision_gate(arms, thresholds, observed_runs=observed_runs)
     return {"plan_digest": plan_digest, "status": "observations_recorded" if observed_runs else "not_run", "observed_runs": observed_runs, "arms": arms,
+            "decision_gate": decision_gate,
             "source_observations_sha256": hashlib.sha256(observations.read_bytes()).hexdigest() if observations else None,
             "comparative_inference": "not_established; model, source, author allocation, isolation and frozen thresholds need audit",
             "host_accepted": "not_established_by_caller_records", "user_impact": "not_established_by_summary"}
+
+
+def _evaluate_decision_gate(arms: dict, thresholds: dict, *, observed_runs: int) -> dict:
+    """Evaluate pre-registered M2 kill/converge rules strictly from blinded arm summaries."""
+    if observed_runs == 0:
+        return {
+            "status": "not_run",
+            "recommendation": "await_real_observations",
+            "metrics": {},
+            "reasons": ["No executed observations recorded yet."],
+        }
+    req_arms = ("B_compact", "S_prefill_single", "E_prefill")
+    missing_scores = [a for a in req_arms if arms[a]["blinded_quality_scored"] == 0]
+    incomplete_denom = [a for a in req_arms if arms[a]["missing_records"] > 0]
+    if missing_scores:
+        return {
+            "status": "incomplete_blinded_scoring",
+            "recommendation": "complete_blinded_scoring_before_decision",
+            "missing_scored_arms": missing_scores,
+            "incomplete_denominator_arms": incomplete_denom,
+            "metrics": {},
+            "reasons": ["All three key arms (B_compact, S_prefill_single, E_prefill) need blinded quality scores before applying stop/converge rules."],
+        }
+    q_b = arms["B_compact"]["observed_quality_pass_rate"]
+    q_s = arms["S_prefill_single"]["observed_quality_pass_rate"]
+    q_e = arms["E_prefill"]["observed_quality_pass_rate"]
+    t_s = arms["S_prefill_single"]["metrics"]["active_seconds"]["observed_mean"]
+    t_e = arms["E_prefill"]["metrics"]["active_seconds"]["observed_mean"]
+    err_b = arms["B_compact"]["metrics"]["serious_evidence_errors"]["observed_mean"]
+    err_s = arms["S_prefill_single"]["metrics"]["serious_evidence_errors"]["observed_mean"]
+    err_e = arms["E_prefill"]["metrics"]["serious_evidence_errors"]["observed_mean"]
+
+    e_vs_s_pp = round((q_e - q_s) * 100.0, 2)
+    s_vs_b_pp = round((q_s - q_b) * 100.0, 2)
+    e_vs_s_time_ratio = round(t_e / t_s, 3) if (t_e is not None and t_s is not None and t_s > 0) else None
+    max_err_inc = thresholds.get("maximum_serious_error_increase")
+    min_e_vs_s_pp = thresholds.get("min_e_vs_s_quality_gain_pp")
+    max_time_ratio = thresholds.get("max_e_vs_s_time_ratio")
+    min_s_vs_b_pp = thresholds.get("min_s_vs_b_quality_gain_pp")
+
+    metrics = {
+        "e_vs_s_quality_delta_pp": e_vs_s_pp,
+        "s_vs_b_quality_delta_pp": s_vs_b_pp,
+        "e_vs_s_time_ratio": e_vs_s_time_ratio,
+        "serious_error_mean_by_arm": {"B_compact": err_b, "S_prefill_single": err_s, "E_prefill": err_e},
+    }
+    if min_e_vs_s_pp is None or max_err_inc is None:
+        return {
+            "status": "thresholds_unfrozen",
+            "recommendation": "freeze_thresholds_before_confirmatory_gate",
+            "metrics": metrics,
+            "reasons": ["Protocol decision_thresholds contain null entries; descriptive comparison only."],
+        }
+    reasons: list[str] = []
+    if incomplete_denom:
+        reasons.append(f"Partial denominator observed (missing records in {incomplete_denom}); treat as interim.")
+    if err_b is not None and err_e is not None and (err_e - err_b) > max_err_inc:
+        reasons.append(f"E_prefill serious evidence error mean ({err_e:.3f}) exceeds B_compact ({err_b:.3f}) beyond tolerance {max_err_inc}.")
+        return {"status": "evaluated", "recommendation": "halt_serious_error_increase", "metrics": metrics, "reasons": reasons}
+    if err_b is not None and err_s is not None and (err_s - err_b) > max_err_inc:
+        reasons.append(f"S_prefill_single serious evidence error mean ({err_s:.3f}) exceeds B_compact ({err_b:.3f}) beyond tolerance {max_err_inc}.")
+        return {"status": "evaluated", "recommendation": "halt_serious_error_increase", "metrics": metrics, "reasons": reasons}
+    if min_s_vs_b_pp is not None and s_vs_b_pp <= min_s_vs_b_pp and e_vs_s_pp < min_e_vs_s_pp:
+        reasons.append(f"Neither S_prefill_single ({s_vs_b_pp:+.2f} pp vs B) nor E_prefill ({e_vs_s_pp:+.2f} pp vs S) cleared quality thresholds.")
+        return {"status": "evaluated", "recommendation": "converge_to_compact_rules_and_stat_cli", "metrics": metrics, "reasons": reasons}
+    if e_vs_s_pp < min_e_vs_s_pp or (max_time_ratio is not None and e_vs_s_time_ratio is not None and e_vs_s_time_ratio >= max_time_ratio):
+        if e_vs_s_pp < min_e_vs_s_pp:
+            reasons.append(f"E_prefill vs S_prefill_single quality gain ({e_vs_s_pp:+.2f} pp) is below +{min_e_vs_s_pp:.1f} pp threshold.")
+        if max_time_ratio is not None and e_vs_s_time_ratio is not None and e_vs_s_time_ratio >= max_time_ratio:
+            reasons.append(f"E_prefill active time ratio ({e_vs_s_time_ratio:.2f}x) reached/exceeded {max_time_ratio:.1f}x cap.")
+        return {"status": "evaluated", "recommendation": "converge_to_single_context_copilot_and_reserve_l2", "metrics": metrics, "reasons": reasons}
+    reasons.append(f"E_prefill cleared +{min_e_vs_s_pp:.1f} pp quality gain ({e_vs_s_pp:+.2f} pp) within time and serious-error bounds.")
+    return {"status": "evaluated", "recommendation": "advance_full_l2_with_prefill", "metrics": metrics, "reasons": reasons}
 
 
 def dry_run_benchmark(benchmark: Path) -> dict:

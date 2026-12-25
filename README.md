@@ -8,6 +8,26 @@
 
 **Parrhesia** 是遵循 [Agent Plugins 1.0.0](https://agent-plugins.org/) 规范的**本地证据校准与双审裁决插件**，配套单源生成的跨平台规则体系 `AGENTS.md`。它通过**认知分工解耦**与**确定性本地状态机（零第三方依赖，仅需 Python 3.11+ 标准库）**，用于约束大模型在科研分析、工程评测与技术决策中的“越级夸大、免责通胀、和稀泥”。独立审查需要宿主提供隔离上下文或使用内置 OS 子进程沙箱运行器；确定性门控用于保障溯源、统计自洽与审查闭环，不替代领域同行评审，真实大模型行为净改善仍待按[对照评价方案](docs/evaluation-plan.md)盲评测量。
 
+### 5 分钟上手（先体检，再跑通真实流程）
+
+```bash
+# 1. 零修改只读体检（Python 路径、OS 沙箱、可选依赖、MCP 握手与线缆字节）
+python -m parrhesia doctor
+
+# 2. 零配置离线端到端演示（生成 1 页核心裁决卡 + 可展开审计 HTML/Markdown 报告）
+python -m parrhesia demo --output ./artifacts/my-demo
+
+# 3. 使用内置参考隔离适配器对冻结案例执行两阶段盲审（先用 dry-run-stub 验通链路，再换真实模型路由）
+python -m parrhesia run-dual-review --workspace ./my-ws --case-id <case_id> --two-stage-blind --offline-env --run-adjudication -- \
+  python -m parrhesia isolated-adapter --provider dry-run-stub
+
+# 4. 接入真实 OpenAI 兼容 / Anthropic / Gemini / 本地 CLI（远程 API 须省略 --offline-env 并显式白名单密钥变量）
+python -m parrhesia run-dual-review --workspace ./my-ws --case-id <case_id> --two-stage-blind --allow-env OPENAI_API_KEY --run-adjudication --auto-export -- \
+  python -m parrhesia isolated-adapter --provider openai-compat --model gpt-4.1-mini --api-key-env OPENAI_API_KEY
+```
+
+> 若从源码仓库直接运行且未执行 `pip install -e .`，因隔离沙箱会切换工作目录并清除 `PYTHONPATH`，请将上述命令中的 `python -m parrhesia isolated-adapter` 替换为绝对路径 `python "$(pwd)/scripts/isolated-adapter.py"`（或先运行 `pip install -e .`）。确定性公开文献案例展示见 [公开争议文献案例集](docs/case-studies/README.md)。
+
 ---
 
 ## 为什么需要 Parrhesia？
@@ -42,7 +62,7 @@
 
 1. **真·两阶段 `estimate_first` 盲审 + 物理 OS 子进程沙箱**
    - `review_packet(stage="evidence_only")` 物理剥离 `question`、`draft`、`hypotheses`、作者主张与 `claim_direction`，分配阶段专属 `packet_nonce` 且禁止回放。
-   - CLI `parrhesia run-isolated` / `run-dual-review --two-stage-blind` 先在独立临时沙箱锁定 `stage1_locked_estimates`（计算 `stage1_estimate_sha256`），核验通过后才在第二沙箱揭示作者措辞；全程洗净敏感环境变量、重定向 `APPDATA`/`XDG_*`、支持 `--offline-env` 与 `--sandbox-mode strict_os`（Linux `bwrap` / macOS `sandbox-exec`，不可用时明确报 `sandbox_unavailable` 不静默降级）、核验 `.parrhesia` 快照防篡改（`sandbox_boundary_violation`）并签发工作区 HMAC `runner_seal`，同时以 `isolation_grade.boundaries` 诚实披露已强制与未覆盖边界。
+   - CLI `parrhesia run-isolated` / `run-dual-review --two-stage-blind` 先在独立临时沙箱锁定 `stage1_locked_estimates`（计算 `stage1_estimate_sha256`），核验通过后才在第二沙箱揭示作者措辞；全程洗净敏感环境变量、重定向 `APPDATA`/`XDG_*`、支持 `--offline-env` 与 `--sandbox-mode strict_os`（Linux `bwrap` / macOS `sandbox-exec`，不可用时明确报 `sandbox_unavailable` 不静默降级）、核验 `.parrhesia` 快照防篡改（`sandbox_boundary_violation`）并签发工作区 HMAC `runner_seal`（绑定 `submission_sha256`），内置零依赖参考适配器 `parrhesia isolated-adapter` 并以 `isolation_grade.boundaries` 诚实披露已强制与未覆盖边界。
 2. **双向对称强制门控（`symmetry_mode="enforced"`）**
    - 行业里常见的检查往往只防夸大，结果模型用“证据有限、仅供参考”躺平逃避结论。Parrhesia v2 默认启用 `symmetry_mode="enforced"`：一端截停越级措辞、空手填 `pass`（`uncited_check_evidence`）与主终点跨零值/未过校正（`primary_effect_crosses_null` / `primary_effect_fails_multiplicity`）；另一端同步拦截无反证降级弃权（`unjustified_downgrade` / `abstention`）、空泛免责（`unjustified_overhedging`）、虚假平衡（`false_balance_neutrality`）与裸术语空改判，强制核验 `abstention_justification`、`actionable_stance` 与具体可观察改判条件。
 3. **11 模式主动型可计算方法学副驾驶（零第三方依赖）**
@@ -51,7 +71,7 @@
    - 通过只追加 DAG（`claim_graph`）、**5 类可执行改判触发器（`reversal_triggers`）**与来源绑定的**事后概率校准（`Brier` / `Log` / `ECE` / `MCE`）**，把单篇论文或单次分析纳入跨时间证据演化。
    - 跨案活体综合自动执行 **三层语义队列去重**：Layer 1 追踪 `derived_from_evidence_ids` 祖先快照 SHA-256、规范 `cohort_id` 与 `NCT`/`GSE`/`phs`/DOI（同时允许同文献内多队列通过显式不同 `cohort_id` 合法并池）；Layer 2 对同 `n ≥ 20` 效应克隆及高文本 3-gram Jaccard（`≥ 0.65`）标出 `suspected_cohort_overlaps`，阻断伪复现直接升级为 `replicated_consistent`，一键生成带静态 SVG 森林图的只读离线 HTML 报告。
 5. **零依赖、线缆预算精简、全宿主单源驱动**
-   - 无需 `pip install` 任何第三方科学或网络包即可运行完整 MCP 服务、SQLite 事件 SHA-256 哈希链、多格式稿件与产物只读摄入（Markdown / LaTeX / DOCX / Quarto / HTML / JATS XML / PDF / `.ipynb` / `.xlsx` / `.parquet`）与离线报告；**28 个强类型 MCP 工具**通过 `$defs`/`$ref` 与 `sha256` 压缩并提供 **5 档线缆配置档**（`full` 81,519 B 至 `review` 10,892 B），从唯一规则源同步支持 Codex、Claude Code、Grok Build CLI、Antigravity 与 ChatGPT 网页端。
+   - 无需 `pip install` 任何第三方科学或网络包即可运行完整 MCP 服务、SQLite 事件 SHA-256 哈希链、多格式稿件与产物只读摄入（Markdown / LaTeX / DOCX / Quarto / HTML / JATS XML / PDF / `.ipynb` / `.xlsx` / `.parquet`）与离线报告；**28 个强类型 MCP 工具**通过 `$defs`/`$ref` 与 `sha256` 压缩并提供 **5 档线缆配置档**（`full` 79,817 B 至 `review` 10,800 B），从唯一规则源同步支持 Codex、Claude Code、Grok Build CLI、Antigravity 与 ChatGPT 网页端。
 
 ### 对比一览：为什么不是“又一个 Prompt / Lint 插件”？
 
@@ -305,14 +325,17 @@ python -m parrhesia demo --output .\artifacts\my-demo
 已有裁定案例可直接生成同样可展开审查的 HTML，无需重新演示或提交裁定：
 
 ```powershell
-python -m parrhesia report --workspace C:\YourWorkspace --case-id case_... --output reports/review.html
+python -m parrhesia report --workspace C:\YourWorkspace --case-id case_... --output reports/review.html --lang zh
 ```
 
-输出路径相对工作区，已有文件不会覆盖。报告读取数据库只读快照，核对冻结摘要和事件链；保留已保存的核验结果、未知状态及用户决定，不重新核验源文件或登记用户接受。
+输出路径相对工作区，已有文件不会覆盖（可用 `--lang en` 导出英文界面）。报告读取数据库只读快照，前置 1 页核心裁决摘要并核对冻结摘要和事件链；保留已保存的核验结果、未知状态及用户决定，不重新核验源文件或登记用户接受。
 
 ### 2. 日常核心 CLI 速查
 
 ```powershell
+# 一键只读环境体检（Python、OS 沙箱、工作区事件链与 MCP 握手）
+python -m parrhesia doctor --workspace C:\YourWorkspace
+
 # 查看当前运行时版本与完整 JSON 契约
 python -m parrhesia contract
 
@@ -322,13 +345,13 @@ python -m parrhesia call scaffold_claim --workspace C:\YourWorkspace --input doc
 # 执行本地分析脚本、自动采集 git/lockfile/输入输出哈希与非密钥环境标记，并生成隔离的 execution 溯源卡
 python -m parrhesia record-exec --workspace C:\YourWorkspace --case-id <case_id> --claim-id C1 --card-id exec-1 --input-file data/clean.csv --output-file results/metrics.json -- python your_analysis.py
 
-# 在独立沙箱、两阶段先估后看与严格边界检查下并发运行双侧盲审（可选直接运行独立裁决并导出）
-python -m parrhesia run-dual-review --workspace C:\YourWorkspace --case-id <case_id> --two-stage-blind --offline-env --run-adjudication --auto-export -- python your_isolated_adapter.py
+# 使用内置零依赖隔离适配器并发运行两阶段盲审（远程 API 省略 --offline-env 并白名单 API Key 环境变量；离线验通路可用 --provider dry-run-stub --offline-env）
+python -m parrhesia run-dual-review --workspace C:\YourWorkspace --case-id <case_id> --two-stage-blind --allow-env OPENAI_API_KEY --run-adjudication --auto-export -- python -m parrhesia isolated-adapter --provider openai-compat --model gpt-4.1-mini --api-key-env OPENAI_API_KEY
 
 # 生成只读跨案活体综合 JSON 与包含三层队列去重表及 SVG 森林图的 HTML 报告（绝不修改数据库）
 python -m parrhesia synthesize --workspace C:\YourWorkspace --output reports/living-synthesis.html
 
-# 启动本地 stdio MCP 服务（可用 --tool-profile explore|compact|review|adjudication 精简工具列表）
+# 启动本地 stdio MCP 服务（默认 full 28 工具；--tool-profile explore|compact|review|adjudication 供对应阶段使用）
 python -m parrhesia serve --workspace C:\YourWorkspace
 ```
 
@@ -366,7 +389,8 @@ python scripts/build-release.py --output dist/parrhesia-0.4.0.zip
   - [L2 审查工作流 Skill (`skills/parrhesia-review/SKILL.md`)](skills/parrhesia-review/SKILL.md) · [L2 科学审查参考 Skill (`skills/parrhesia-l2-reference/SKILL.md`)](skills/parrhesia-l2-reference/SKILL.md)
   - [Antigravity 接入说明 (`docs/antigravity-integration.md`)](docs/antigravity-integration.md) · [Grok 接入说明 (`docs/grok-integration.md`)](docs/grok-integration.md) · [ChatGPT 接入说明 (`docs/chatgpt-integration.md`)](docs/chatgpt-integration.md)
   - [仓库精简 `AGENTS.md`](AGENTS.md) · [通用完整规则模板](templates/AGENTS.parrhesia.md) · [Codex 精简模板](templates/AGENTS.parrhesia.codex.md) · [ChatGPT 模板](templates/AGENTS.parrhesia.chatgpt.md)
-- **核验与审计记录**
+- **核验、案例与评测记录**
+  - [公开争议文献案例集 (`docs/case-studies/README.md`)](docs/case-studies/README.md) · [作者负担与真实 LLM 试评协议 (`docs/evaluation/author-impact-pilot.md`)](docs/evaluation/author-impact-pilot.md)
   - [2026-11-21 两阶段盲审、隔离强化与三层队列去重核验 (`docs/verification/hardening-2026-11-21.md`)](docs/verification/hardening-2026-11-21.md) · [0.3.0 桌面宿主验收摘要 (`docs/verification/release-0.3.0.md`)](docs/verification/release-0.3.0.md) · [0.2.0 交付核验 (`docs/verification/release-0.2.0.md`)](docs/verification/release-0.2.0.md)
   - [导入工程核验 (`docs/verification/artifact-ingestion-2026-11-15.md`)](docs/verification/artifact-ingestion-2026-11-15.md) · [协议体积核验 (`docs/verification/protocol-load-2026-11-16.md`)](docs/verification/protocol-load-2026-11-16.md)
   - [Stage 0 对照评估报告 (`docs/verification/stage0-evaluation.md`)](docs/verification/stage0-evaluation.md) · [反空转门控核验 (`docs/verification/anti-stall-gates.md`)](docs/verification/anti-stall-gates.md) · [门控绕过硬化核验 (`docs/verification/gate-bypass-hardening-20261019.md`)](docs/verification/gate-bypass-hardening-20261019.md)
