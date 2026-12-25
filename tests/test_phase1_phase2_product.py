@@ -86,7 +86,10 @@ class Phase1AndPhase2ProductTests(unittest.TestCase):
             self.assertEqual(inv["usage"], {"input_tokens": 120, "output_tokens": 45})
             self.assertEqual(extract_json_object(inv["text"]), {"status": "ok"})
 
-        # 3. CLI provider mode works via {prompt_file}
+        # 3. CLI provider mode works via {prompt_file} (including Windows quoted path splitting)
+        from parrhesia.isolated_adapter import _split_cli_cmd
+        win_tokens = _split_cli_cmd(r'"C:\Python311\python.exe" "D:\work\mock_cli.py" "{prompt_file}"', is_windows=True)
+        self.assertEqual(win_tokens, [r"C:\Python311\python.exe", r"D:\work\mock_cli.py", "{prompt_file}"])
         with tempfile.TemporaryDirectory() as tmp:
             echo_cli = Path(tmp) / "mock_cli.py"
             echo_cli.write_text(

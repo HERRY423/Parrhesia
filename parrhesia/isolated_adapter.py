@@ -241,6 +241,20 @@ def _http_post_json(
     return data
 
 
+def _split_cli_cmd(raw: str, *, is_windows: bool | None = None) -> list[str]:
+    """Parse a shell-like command string safely on both Windows and POSIX."""
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    tokens = shlex.split(raw, posix=not win)
+    if win:
+        cleaned: list[str] = []
+        for tok in tokens:
+            if len(tok) >= 2 and ((tok[0] == '"' and tok[-1] == '"') or (tok[0] == "'" and tok[-1] == "'")):
+                tok = tok[1:-1]
+            cleaned.append(tok)
+        tokens = cleaned
+    return tokens
+
+
 def invoke_text_provider(
     *,
     provider: str,
@@ -366,8 +380,9 @@ def invoke_text_provider(
             tf.write(combined)
             prompt_file = tf.name
         try:
-            tokens = [tok.replace("{prompt_file}", prompt_file) for tok in shlex.split(cli_cmd, posix=(os.name != "nt"))]
-            uses_file = any("{prompt_file}" in tok for tok in shlex.split(cli_cmd, posix=(os.name != "nt")))
+            raw_tokens = _split_cli_cmd(cli_cmd)
+            uses_file = any("{prompt_file}" in tok for tok in raw_tokens)
+            tokens = [tok.replace("{prompt_file}", prompt_file) for tok in raw_tokens]
             proc = subprocess.run(
                 tokens,
                 input=None if uses_file else combined,
