@@ -237,7 +237,8 @@ class HardeningP0ToP2Tests(unittest.TestCase):
             seatbelt_cmd = _wrap_os_sandbox_cmd(
                 ["python3", "r.py"], sandbox_dir=sbx, backend="sandbox-exec", offline_env=True, workspace=ws,
             )
-            self.assertIn(f'(deny file-read* (subpath "{p_dir}"))', seatbelt_cmd[2])
+            p_dir_escaped = p_dir.replace("\\", "\\\\").replace('"', '\\"')
+            self.assertIn(f'(deny file-read* (subpath "{p_dir_escaped}"))', seatbelt_cmd[2])
 
             # 2. bwrap on PATH without usable unprivileged userns cleanly reports unavailable
             with patch("sys.platform", "linux"), \
@@ -310,6 +311,50 @@ class HardeningP0ToP2Tests(unittest.TestCase):
                         except OSError:
                             pass
                     self.assertFalse(alive, f"Grandchild PID {gc_pid} leaked after timeout")
+
+            # 5. Live kernel strict_os check whenever usable bwrap is present on the host
+            if _detect_os_sandbox_backend() == "bwrap":
+                probe = Path(tmp) / "bwrap_probe.py"
+                probe.write_text(
+                    "import json, os\n"
+                    "from pathlib import Path\n"
+                    "ws_p = Path(os.environ['PROBE_WS'])\n"
+                    "key_exists = (ws_p / '.parrhesia' / 'runner.key').exists()\n"
+                    "db_exists = (ws_p / '.parrhesia' / 'state.sqlite3').exists()\n"
+                    "try:\n"
+                    "    (ws_p / 'escape.txt').write_text('x', encoding='utf-8')\n"
+                    "    ws_writable = True\n"
+                    "except OSError:\n"
+                    "    ws_writable = False\n"
+                    "print(json.dumps({\n"
+                    "    'reviewer': {'context_id': 'bwrap-live', 'model': 'm'},\n"
+                    "    'covered_claim_ids': ['C1'],\n"
+                    "    'claim_stances': [{'claim_id': 'C1', 'stance': 'insufficient_evidence',\n"
+                    "        'rationale': f'bwrap live probe key={key_exists} db={db_exists} write={ws_writable}; observational design lacks causal identification.',\n"
+                    "        'evidence_ids': []}],\n"
+                    "    'unread_evidence_ids': [],\n"
+                    "    'findings': [],\n"
+                    "}))\n",
+                    encoding="utf-8",
+                )
+                prev_probe = os.environ.get("PROBE_WS")
+                os.environ["PROBE_WS"] = str(ws.resolve())
+                try:
+                    live_res = run_isolated_subprocess(
+                        ws, cid, "overclaim", [sys.executable, "-X", "utf8", str(probe)],
+                        sandbox_mode="strict_os", allow_env=["PROBE_WS"], auto_submit=True,
+                    )
+                finally:
+                    if prev_probe is None:
+                        os.environ.pop("PROBE_WS", None)
+                    else:
+                        os.environ["PROBE_WS"] = prev_probe
+                self.assertEqual(live_res["termination_status"], "completed")
+                self.assertTrue(live_res["submitted"])
+                self.assertIn("os_sandbox_bwrap", live_res["isolation_grade"]["boundaries"]["enforced"])
+                self.assertIn("parrhesia_state_read_masked", live_res["isolation_grade"]["boundaries"]["enforced"])
+                rat = live_res["submission_result"]["review"]["claim_stances"][0]["rationale"]
+                self.assertIn("key=False db=False write=False", rat)
 
     # ------------------------------------------------------------------
     # P1-1: Same-paper multi-cohort pooling + anti-bypass + DAG descendant cascade
