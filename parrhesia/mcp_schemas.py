@@ -148,7 +148,7 @@ def _assessment_schema() -> dict[str, Any]:
     return _obj(
         {
             "status": _enum(CHECK_STATUSES),
-            "reason": _str(description="Concrete basis, location, or explicit gap/inapplicability reason."),
+            "reason": _str(),
             "evidence_ids": _id_list(),
         },
         ["status", "reason", "evidence_ids"],
@@ -273,11 +273,11 @@ def _effect_record_schema() -> dict[str, Any]:
             "n": {"type": "integer", "minimum": 1},
             "events": {"type": "integer", "minimum": 0},
             "decimals": {"type": "integer", "minimum": 0, "maximum": 8},
-            "scale": _enum(EFFECT_SCALES, "Proportion/rate scale ('unit'|'percentage')."),
+            "scale": _enum(EFFECT_SCALES),
             "beneficial_if": _enum(EFFECT_BENEFICIAL_POLARITY),
-            "claim_direction": _enum(EFFECT_DIRECTIONS, "Asserted direction; omitted skips alignment."),
-            "inference_method": _enum(INFERENCE_METHODS, "Declared CI/p method on stated scale."),
-            "count_basis": _enum(COUNT_BASES, "Binary denominator basis for GRIM."),
+            "claim_direction": _enum(EFFECT_DIRECTIONS),
+            "inference_method": _enum(INFERENCE_METHODS),
+            "count_basis": _enum(COUNT_BASES),
             "cohort_id": _str(200),
             "quote_substring": _str(2000),
             "notes": _str(4000),
@@ -501,22 +501,37 @@ def _draft_claim_output_schema() -> dict[str, Any]:
 def _share_repeated_values(schema: dict[str, Any]) -> dict[str, Any]:
     """Reuse exact fragments only when references reduce serialized bytes.
 
-    These fragments do not contain each other. A definition is emitted only
-    when reused in this document, keeping every tool independently resolvable.
+    Composite candidates are checked before leaf candidates so matching stops
+    before recursing into an already-matched fragment, preserving idempotency
+    while keeping every tool schema independently resolvable.
     """
     candidates = {
+        "nullable_id": _nullable_str(200),
+        "nullable_str": _nullable_str(),
+        "id_list": _id_list(),
+        "obj_list": {"type": "array", "items": {"type": "object"}},
+        "str_list": {"type": "array", "items": {"type": "string"}},
         "claim_type": _enum(tuple(TYPE_LEVELS)),
         "evidence_level": _enum(ALL_EVIDENCE_LEVELS),
+        "claim_basis": _enum(BASES),
+        "evidence_kind": _enum(EVIDENCE_KINDS),
+        "design_family": _enum(tuple(DESIGN_FIELDS)),
+        "lineage_relation": _enum(CLAIM_LINEAGE_RELATIONS),
+        "effect_direction": _enum(EFFECT_DIRECTIONS),
         "verdict": _enum(VERDICTS),
         "check_status": _enum(CHECK_STATUSES),
         "card_status": _enum(CARD_STATUSES),
-        "id_list": _id_list(),
-        "id": _str(200),
-        "text": _str(),
+        "provenance": _enum(PROVENANCE),
         "effect_metric": _enum(EFFECT_METRICS),
         "endpoint_role": _enum(EFFECT_RECORD_ROLES),
         "fork_role": _enum(EXECUTION_FORK_ROLES),
         "case_relation": _enum(CASE_RELATIONS),
+        "inference_method": _enum(INFERENCE_METHODS),
+        "stat_format": _enum(STAT_FORMATS),
+        "str_2000": _str(2000),
+        "str_4000": _str(4000),
+        "id": _str(200),
+        "text": _str(),
         "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     }
     counts = dict.fromkeys(candidates, 0)
@@ -527,8 +542,10 @@ def _share_repeated_values(schema: dict[str, Any]) -> dict[str, Any]:
                 if node == value:
                     if not replace:
                         counts[name] += 1
-                    elif name in reused:
+                        return node
+                    if name in reused:
                         return {"$ref": f"#/$defs/{name}"}
+                    return node
             return {key: walk(value, replace=replace) for key, value in node.items()}
         if isinstance(node, list):
             return [walk(value, replace=replace) for value in node]
@@ -622,6 +639,7 @@ def _isolation_receipt_schema() -> dict[str, Any]:
             "memory_enabled": {"type": "boolean"},
             "tool_profile": _str(64),
             "transcript_sha256": dict(sha),
+            "submission_sha256": dict(sha),
             "model_route": _str(200),
             "env_scrubbed": {"type": "boolean"},
             "isolated_cwd": {"type": "boolean"},
@@ -784,7 +802,7 @@ def _effect_output_schema() -> dict[str, Any]:
 
 
 def _action_specs() -> list[dict[str, Any]]:
-    case_id_prop = _str(200, "Target case ID in the active workspace.")
+    case_id_prop = _str(200)
     return [
         {
             "name": "parrhesia_draft_manuscript",
@@ -823,6 +841,7 @@ def _action_specs() -> list[dict[str, Any]]:
                 "manuscript_path": _str(2000),
                 "sheet_name": _str(200),
                 "assumed_reported_scale": _enum(("auto", "unit", "percentage")),
+                "pdf_backend": _enum(("stdlib", "auto")),
             }, ["case_id", "evidence_id"]),
             "outputSchema": _obj({"effect_records": {"type": "array", "items": _effect_output_schema()}, "issues": {"type": "array", "items": {"type": "object"}}, "status": {"type": "string"}}, ["effect_records", "issues", "status"], additional_properties=True),
             "annotations": _annotations(read_only=True, idempotent=True),
@@ -834,15 +853,15 @@ def _action_specs() -> list[dict[str, Any]]:
                 {
                     "question": _str(200_000),
                     "draft": _str(1_000_000),
-                    "domain": _enum(DOMAINS, "Case domain ('scientific' default or 'general')."),
+                    "domain": _enum(DOMAINS),
                     "writer_context_id": _nullable_str(200),
                     "schema_version": {"type": "integer", "enum": [2], "default": 2},
                     "blind": {"type": "boolean", "default": True},
                     "blind_mode": _enum(BLIND_MODES),
                     "symmetry_mode": _enum(SYMMETRY_MODES),
-                    "prior_case_ids": _id_list(minimum=0, maximum=MAX_PRIOR_CASES, description="Optional prior case IDs in the workspace linked to this follow-up case."),
-                    "supersedes_case_id": _str(200, "Optional prior case ID superseded by this case."),
-                    "case_relation": _enum(CASE_RELATIONS, "Optional longitudinal case relation."),
+                    "prior_case_ids": _id_list(minimum=0, maximum=MAX_PRIOR_CASES),
+                    "supersedes_case_id": _str(200),
+                    "case_relation": _enum(CASE_RELATIONS),
                 },
                 ["question", "draft"],
             ),
@@ -1490,6 +1509,7 @@ def _action_specs() -> list[dict[str, Any]]:
                     "state": {"type": "string"},
                     "recorded_outcome": {"type": "object"},
                     "calibration_outcome_count": {"type": "integer"},
+                    "scoring_advisory": {"type": "string"},
                 },
                 ["case_id", "state", "recorded_outcome", "calibration_outcome_count"],
             ),
@@ -1640,6 +1660,7 @@ def tool_definitions(*, schema_mode: str = "shared", tool_profile: str = "full")
     definitions = [*base_tools, *_action_specs()]
     for tool in definitions:
         tool["inputSchema"] = _share_repeated_values(tool["inputSchema"])
+        tool["outputSchema"] = _share_repeated_values(tool["outputSchema"])
         if schema_mode == "inline":
             for key in ("inputSchema", "outputSchema"):
                 tool[key] = inline_schema(tool[key])

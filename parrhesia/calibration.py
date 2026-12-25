@@ -468,10 +468,10 @@ def compute_calibration_report(
         if not adjudication_is_effective(c):
             continue
 
-        explicit_by_claim: dict[str, dict] = {}
+        explicit_history_by_claim: dict[str, list[dict]] = {}
         for item in c.get("calibration_outcomes") or ():
             if isinstance(item, dict) and item.get("claim_id"):
-                explicit_by_claim[item["claim_id"]] = item
+                explicit_history_by_claim.setdefault(item["claim_id"], []).append(item)
 
         claims_by_id = {cl["id"]: cl for cl in c.get("claims", ())}
         ds_cases = [other for other in ordered if other["case_id"] != c["case_id"]]
@@ -489,8 +489,15 @@ def compute_calibration_report(
 
             explicit_p = dec.get("forecast_probability")
             effective_p = float(explicit_p) if explicit_p is not None else _default_effective_probability(dec)
-            explicit_out = explicit_by_claim.get(cid)
+            claim_history = explicit_history_by_claim.get(cid) or []
+            explicit_out = claim_history[-1] if claim_history else None
             source_binding = _resolution_binding(explicit_out, c, cases_by_id, evidence_by_id) if explicit_out else None
+            prior_verified_superseded = False
+            if len(claim_history) > 1 and source_binding is not None and source_binding["status"] != "source_verified":
+                prior_verified_superseded = any(
+                    _resolution_binding(prev, c, cases_by_id, evidence_by_id)["status"] == "source_verified"
+                    for prev in claim_history[:-1]
+                )
             followups = followups_index.get((c["case_id"], cid), [])
 
             resolution_mode = "unresolved"
@@ -498,23 +505,36 @@ def compute_calibration_report(
             outcome_score: float | None = None
             resolution_source: str | None = None
             score_issue: str | None = None
+            pending_explicit_note: dict[str, Any] | None = None
 
-            if explicit_out is not None:
-                resolution_mode = "explicit" if source_binding["status"] == "source_verified" else "reported_unverified"
+            if explicit_out is not None and source_binding["status"] == "source_verified":
+                resolution_mode = "explicit"
                 outcome = explicit_out["outcome"]
                 resolution_source = explicit_out["resolution_source"]
                 reported_score = explicit_out.get("outcome_score")
                 if not _score_matches_outcome(outcome, reported_score):
                     score_issue = "outcome_score_conflicts_with_label"
-                    if resolution_mode == "explicit":
-                        resolution_mode = "reported_score_conflict"
-                elif resolution_mode == "explicit":
+                    resolution_mode = "reported_score_conflict"
+                else:
                     outcome_score = reported_score
             elif followups:
                 latest_fu = followups[-1]
                 outcome, outcome_score = _infer_graph_outcome(latest_fu["relation"], latest_fu["verdict"])
                 resolution_mode = "graph_inferred"
                 resolution_source = "follow_up_case"
+                if explicit_out is not None:
+                    pending_explicit_note = {
+                        "resolution_source": explicit_out.get("resolution_source"),
+                        "outcome": explicit_out.get("outcome"),
+                        "binding_reason": source_binding.get("reason") if source_binding else None,
+                    }
+            elif explicit_out is not None:
+                resolution_mode = "reported_unverified"
+                outcome = explicit_out["outcome"]
+                resolution_source = explicit_out["resolution_source"]
+                reported_score = explicit_out.get("outcome_score")
+                if not _score_matches_outcome(outcome, reported_score):
+                    score_issue = "outcome_score_conflicts_with_label"
 
             if outcome_score is not None:
                 brier = (effective_p - outcome_score) ** 2
@@ -541,9 +561,11 @@ def compute_calibration_report(
                     ):
                         fired_triggers_confirmed_reversal_count += 1
 
-            interval_records.extend(_evaluate_interval_for_claim(c["case_id"], clm, explicit_out if source_binding and source_binding["status"] == "source_verified" else None, followups if explicit_out is None else []))
+            interval_explicit = explicit_out if (source_binding and source_binding["status"] == "source_verified") else None
+            interval_followups = followups if resolution_mode == "graph_inferred" else []
+            interval_records.extend(_evaluate_interval_for_claim(c["case_id"], clm, interval_explicit, interval_followups))
 
-            claim_records.append({
+            record_out: dict[str, Any] = {
                 "case_id": c["case_id"],
                 "claim_id": cid,
                 "domain": c.get("domain"),
@@ -563,7 +585,12 @@ def compute_calibration_report(
                 "score_issue": score_issue,
                 "trigger_count": len(claims_trigs),
                 "fired_trigger_ids": [t["id"] for t in fired_trigs],
-            })
+                "explicit_outcome_history_count": len(claim_history),
+                "prior_verified_outcome_superseded": prior_verified_superseded,
+            }
+            if pending_explicit_note is not None:
+                record_out["pending_explicit_note"] = pending_explicit_note
+            claim_records.append(record_out)
 
     resolved_scored = [r for r in claim_records if r["outcome_score"] is not None]
     explicit_scored = [r for r in resolved_scored if r["forecast_probability"] is not None and r["outcome"] in _BINARY_OUTCOMES]

@@ -29,7 +29,10 @@ from .gates import (
     validate_mechanical, validate_non_placeholder_text, validate_rationale, validate_reversal_condition,
     validate_stances, validate_unread_ack,
 )
-from .isolation import BLIND_MODES, PACKET_STAGES, compute_isolation_grade, packet_content_sha256, validate_isolation_receipt
+from .isolation import (
+    BLIND_MODES, PACKET_STAGES, compute_isolation_grade, packet_content_sha256,
+    submission_content_sha256, validate_isolation_receipt,
+)
 from .methods import analyze_design
 from .synthesis import dispatch_lineage_synthesis, synthesize_claim_lineage
 from .packets import (
@@ -556,12 +559,25 @@ class Engine:
                 "outcome_digest": _digest(record),
             },
         )
-        return {
+        out: dict[str, Any] = {
             "case_id": case["case_id"],
             "state": case["state"],
             "recorded_outcome": record,
             "calibration_outcome_count": len(case["calibration_outcomes"]),
         }
+        binding = record.get("source_binding") or {}
+        if binding.get("status") != "source_verified":
+            reason_code = binding.get("reason") or "unverified"
+            if reason_code == "trigger_is_not_independent_outcome":
+                out["scoring_advisory"] = (
+                    "Recorded for audit only (pending): resolution_source='trigger_evaluation' is not an independent outcome "
+                    "and does not enter proper calibration scoring. Link an adjudicated 'follow_up_case' or verified 'external_evidence' to score."
+                )
+            else:
+                out["scoring_advisory"] = (
+                    f"Recorded as pending ({reason_code}); will not enter proper calibration scoring until resolved with verified evidence or an adjudicated follow-up case."
+                )
+        return out
 
     def _calibration_sources(
         self,
@@ -1039,7 +1055,7 @@ class Engine:
         from .stat_import import compare_manuscript, parse_statistics
         fields(
             payload,
-            {"case_id", "evidence_id", "format", "column_map", "manuscript_path", "sheet_name", "assumed_reported_scale"},
+            {"case_id", "evidence_id", "format", "column_map", "manuscript_path", "sheet_name", "assumed_reported_scale", "pdf_backend"},
             {"case_id", "evidence_id"},
             "extract_effects",
         )
@@ -1050,6 +1066,7 @@ class Engine:
             ("auto", "unit", "percentage"),
             "assumed_reported_scale",
         )
+        pdf_backend = enum(payload.get("pdf_backend", "stdlib"), ("stdlib", "auto"), "pdf_backend")
         evidence = next((e for e in case["evidence"] if e["evidence_id"] == evidence_id), None)
         if evidence is None:
             fail("unknown_evidence", "evidence_id is not registered in this case")
@@ -1072,6 +1089,7 @@ class Engine:
                 self._read_source(path),
                 path.relative_to(self.workspace).as_posix(),
                 include_resolver=self._tex_include_resolver,
+                pdf_backend=pdf_backend,
             )
             result["manuscript_comparison"] = compare_manuscript(
                 result["effect_records"],
@@ -1614,6 +1632,7 @@ class Engine:
                 expected_packet_sha256=packet_content_sha256(
                     self._assemble_review_packet(db, case, role, bool(case.get("blind", False)))
                 ),
+                expected_submission_sha256=submission_content_sha256(role, payload),
                 workspace=self.workspace,
                 label="submit_review.isolation_receipt",
             )
@@ -1733,6 +1752,7 @@ class Engine:
                 expected_packet_sha256=packet_content_sha256(
                     self._assemble_adjudication_packet(db, case)
                 ),
+                expected_submission_sha256=submission_content_sha256("adjudication", payload),
                 workspace=self.workspace,
                 label="submit_adjudication.isolation_receipt",
             )

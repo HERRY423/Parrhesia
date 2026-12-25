@@ -113,6 +113,42 @@ def check_generated(root: Path) -> None:
         raise ValueError("Generated policy drift: " + ", ".join(stale) + "; run python scripts/generate-policy.py")
 
 
+SOURCE_BYTE_BUDGET = 96_000
+TARGET_BYTE_BUDGETS = {
+    "AGENTS.md": 10_240,
+    "templates/AGENTS.parrhesia.md": 11_000,
+    "templates/AGENTS.parrhesia.codex.md": 11_000,
+    "templates/AGENTS.parrhesia.chatgpt.md": 11_000,
+    "skills/parrhesia-review/references/basics.md": 11_000,
+    "skills/parrhesia-review/SKILL.md": 5_000,
+    "skills/parrhesia-l2-reference/SKILL.md": 32_000,
+    "skills/parrhesia-review/references/workflow.md": 14_000,
+}
+
+
+def budget_report(root: Path) -> dict[str, object]:
+    """Return byte sizes and headroom for policy source and every generated target."""
+    src_bytes = len((root / SOURCE).read_bytes())
+    expected = expected_files(root)
+    targets = {}
+    for rel, content in expected.items():
+        used = len(content.encode("utf-8"))
+        cap = TARGET_BYTE_BUDGETS.get(rel)
+        targets[rel] = {
+            "bytes": used,
+            **({"budget": cap, "headroom": cap - used} if cap is not None else {}),
+        }
+    return {
+        "source": {
+            "path": SOURCE,
+            "bytes": src_bytes,
+            "budget": SOURCE_BYTE_BUDGET,
+            "headroom": SOURCE_BYTE_BUDGET - src_bytes,
+        },
+        "targets": targets,
+    }
+
+
 def generate(root: Path) -> list[str]:
     expected = expected_files(root)  # Validate the complete source before any write.
     changed = []

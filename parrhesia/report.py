@@ -489,7 +489,7 @@ def render_markdown_report(
                 for bkey in ("env_scrubbed", "isolated_cwd", "two_stage_blind", "workspace_untouched"):
                     if bkey in rec:
                         manifest[bkey] = bool(rec[bkey])
-                for skey in ("stage1_estimate_sha256", "stage1_transcript_sha256", "os_sandbox"):
+                for skey in ("submission_sha256", "stage1_estimate_sha256", "stage1_transcript_sha256", "os_sandbox"):
                     if rec.get(skey):
                         manifest[skey] = rec[skey]
             lines.append("")
@@ -524,7 +524,7 @@ def render_markdown_report(
             for bkey in ("env_scrubbed", "isolated_cwd", "two_stage_blind", "workspace_untouched"):
                 if bkey in arec:
                     adj_iso_extra[bkey] = bool(arec[bkey])
-            for skey in ("stage1_estimate_sha256", "stage1_transcript_sha256", "os_sandbox"):
+            for skey in ("submission_sha256", "stage1_estimate_sha256", "stage1_transcript_sha256", "os_sandbox"):
                 if arec.get(skey):
                     adj_iso_extra[skey] = arec[skey]
         if adj_iso_extra:

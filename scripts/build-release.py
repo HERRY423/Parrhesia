@@ -37,6 +37,17 @@ def validate_versions(root: Path, manifest: dict) -> None:
             target_version = compat.get("plugins", [{}])[0].get("version") if rel.endswith("marketplace.json") else compat.get("version")
             if target_version != version:
                 raise ValueError(f"Release version mismatch in {rel}")
+    agents_market_path = root / ".agents/plugins/marketplace.json"
+    if agents_market_path.is_file():
+        agents_market = json.loads(agents_market_path.read_text(encoding="utf-8"))
+        plugins = agents_market.get("plugins")
+        if not isinstance(plugins, list) or not plugins or not isinstance(plugins[0], dict):
+            raise ValueError("Malformed plugin entry in .agents/plugins/marketplace.json")
+        entry = plugins[0]
+        if entry.get("name") != manifest.get("name"):
+            raise ValueError("Plugin name mismatch in .agents/plugins/marketplace.json")
+        if "version" in entry and entry["version"] != version:
+            raise ValueError("Release version mismatch in .agents/plugins/marketplace.json")
 
 
 def build(output: Path) -> dict:

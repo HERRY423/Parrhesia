@@ -119,6 +119,7 @@ def analyze_claim_copilot(
     prior_exploratory_forks: int = 0,
     alpha: float = 0.05,
     include_ceiling_diff: bool = True,
+    evidence_only: bool = False,
 ) -> dict[str, Any]:
     """Run all applicable computable methodology diagnostics on a single v2 claim (read-only, blind-safe)."""
     cid = str(claim.get("id") or "C1")
@@ -140,9 +141,9 @@ def analyze_claim_copilot(
 
     # --- Probe 1: Observational Causal / Association E-Value ---
     evalue_results: list[dict[str, Any]] = []
-    if ctype in ("causal_effect", "association", "mechanism") or is_observational:
+    if evidence_only or ctype in ("causal_effect", "association", "mechanism") or is_observational:
         for rec in effect_records:
-            if rec.get("endpoint_role") not in PRIMARY_EFFECT_ROLES:
+            if not evidence_only and rec.get("endpoint_role") not in PRIMARY_EFFECT_ROLES:
                 continue
             metric = rec.get("metric")
             est = rec.get("estimate")
@@ -155,6 +156,10 @@ def analyze_claim_copilot(
             try:
                 ev_res = _compute_evalue(ev_payload)
             except Exception:
+                continue
+            if evidence_only:
+                ev_clean = {k: v for k, v in ev_res.items() if k != "suggested_causal_sensitivity_reason"}
+                evalue_results.append({"record_id": rec.get("id"), "endpoint": rec.get("endpoint"), **ev_clean})
                 continue
             evalue_results.append({"record_id": rec.get("id"), "endpoint": rec.get("endpoint"), **ev_res})
             band = ev_res["robustness_band"]
@@ -197,7 +202,7 @@ def analyze_claim_copilot(
     # --- Probe 2: Null Primary Effect -> Implied 90% TOST Equivalence Margin ---
     null_tost_results: list[dict[str, Any]] = []
     for rec in effect_records:
-        if rec.get("endpoint_role") not in PRIMARY_EFFECT_ROLES:
+        if not evidence_only and rec.get("endpoint_role") not in PRIMARY_EFFECT_ROLES:
             continue
         crosses = False
         try:
@@ -211,6 +216,8 @@ def analyze_claim_copilot(
         tost_info = _implied_tost_90_margin(rec)
         if tost_info is not None:
             null_tost_results.append({"record_id": rec.get("id"), "endpoint": rec.get("endpoint"), **tost_info})
+            if evidence_only:
+                continue
             lo90, hi90 = tost_info["tost_90_ci_low"], tost_info["tost_90_ci_high"]
             advisories.append({
                 "code": "null_effect_implied_equivalence_margin",
@@ -237,12 +244,15 @@ def analyze_claim_copilot(
     for idx, rec in enumerate(effect_records):
         pv = rec.get("p_value")
         if isinstance(pv, (int, float)) and not isinstance(pv, bool) and 0.0 <= float(pv) <= 1.0:
-            role_raw = rec.get("endpoint_role") or "unspecified"
-            role_mapped = (
-                "primary" if role_raw in ("primary", "benchmark")
-                else "secondary" if role_raw in ("secondary", "safety", "sensitivity")
-                else "exploratory"
-            )
+            if evidence_only:
+                role_mapped = "exploratory"
+            else:
+                role_raw = rec.get("endpoint_role") or "unspecified"
+                role_mapped = (
+                    "primary" if role_raw in ("primary", "benchmark")
+                    else "secondary" if role_raw in ("secondary", "safety", "sensitivity")
+                    else "exploratory"
+                )
             p_entries.append({
                 "id": str(rec.get("id") or f"rec_{idx + 1}"),
                 "p_value": float(pv),
@@ -253,8 +263,9 @@ def analyze_claim_copilot(
         (int(r["family_size"]) for r in effect_records if isinstance(r.get("family_size"), int) and not isinstance(r.get("family_size"), bool)),
         default=0,
     )
-    extra_forks = max(int(prior_exploratory_forks), max(0, scoped_execs - len(p_entries)))
-    eff_m = max(len(p_entries), len(p_entries) + extra_forks, max_declared_family)
+    post_promotion_extra_execs = max(0, scoped_execs - len(p_entries))
+    extra_forks = int(prior_exploratory_forks) + post_promotion_extra_execs
+    eff_m = max(len(p_entries) + extra_forks, max_declared_family)
     if p_entries and eff_m > 1:
         mult_payload: dict[str, Any] = {
             "mode": "multiplicity_audit",
@@ -265,42 +276,54 @@ def analyze_claim_copilot(
         }
         try:
             mult_res = _compute_multiplicity_audit(mult_payload)
-            probes["multiplicity_audit"] = mult_res
-            eroded_primary = [
-                r for r in mult_res["adjusted_tests"]
-                if r["role"] == "primary" and r["status"] == "fails_multiplicity"
-            ]
-            if eroded_primary:
-                ids_str = ", ".join(r["id"] for r in eroded_primary)
-                advisories.append({
-                    "code": "primary_effect_eroded_by_multiplicity",
-                    "risk_axis": "overclaim_risk",
-                    "priority": "high",
-                    "message": (
-                        f"Primary endpoint(s) [{ids_str}] are nominally p < {alpha:g} but fail Holm-Bonferroni FWER "
-                        f"and BH-FDR across effective family M={eff_m} (Bonferroni cutoff={mult_res['bonferroni_alpha']:.4g})."
-                    ),
-                })
-                next_actions.append({
-                    "priority": "high",
-                    "action_kind": "apply_multiplicity_correction_or_replicate",
-                    "reason": f"Multiplicity erosion across M={eff_m} tests/forks.",
-                    "decision_impact": "Prevents overclaiming exploratory hits as FWER-confirmed effects.",
-                })
-            elif mult_res["holm_fwer_significant_count"] > 0:
-                advisories.append({
-                    "code": "primary_effect_survives_fwer",
-                    "risk_axis": "underclaim_risk",
-                    "priority": "low",
-                    "message": (
-                        f"{mult_res['holm_fwer_significant_count']} endpoint(s) survive Holm-Bonferroni FWER across M={eff_m}; "
-                        "do not downgrade FWER-surviving endpoints using generic multiplicity caveats."
-                    ),
-                })
-            check_drafts["statistics.multiplicity_selection"] = {
-                "candidate_reason": mult_res["suggested_multiplicity_reason"],
-                "requires_evidence_verification": True,
+            mult_res["fork_accounting"] = {
+                "reported_p_values": len(p_entries),
+                "prior_exploratory_forks": int(prior_exploratory_forks),
+                "post_promotion_extra_execs": post_promotion_extra_execs,
+                "declared_family_size": max_declared_family,
+                "effective_family_size": eff_m,
             }
+            if evidence_only:
+                probes["multiplicity_audit"] = {
+                    k: v for k, v in mult_res.items() if k != "suggested_multiplicity_reason"
+                }
+            else:
+                probes["multiplicity_audit"] = mult_res
+                eroded_primary = [
+                    r for r in mult_res["adjusted_tests"]
+                    if r["role"] == "primary" and r["status"] == "fails_multiplicity"
+                ]
+                if eroded_primary:
+                    ids_str = ", ".join(r["id"] for r in eroded_primary)
+                    advisories.append({
+                        "code": "primary_effect_eroded_by_multiplicity",
+                        "risk_axis": "overclaim_risk",
+                        "priority": "high",
+                        "message": (
+                            f"Primary endpoint(s) [{ids_str}] are nominally p < {alpha:g} but fail Holm-Bonferroni FWER "
+                            f"and BH-FDR across effective family M={eff_m} (Bonferroni cutoff={mult_res['bonferroni_alpha']:.4g})."
+                        ),
+                    })
+                    next_actions.append({
+                        "priority": "high",
+                        "action_kind": "apply_multiplicity_correction_or_replicate",
+                        "reason": f"Multiplicity erosion across M={eff_m} tests/forks.",
+                        "decision_impact": "Prevents overclaiming exploratory hits as FWER-confirmed effects.",
+                    })
+                elif mult_res["holm_fwer_significant_count"] > 0:
+                    advisories.append({
+                        "code": "primary_effect_survives_fwer",
+                        "risk_axis": "underclaim_risk",
+                        "priority": "low",
+                        "message": (
+                            f"{mult_res['holm_fwer_significant_count']} endpoint(s) survive Holm-Bonferroni FWER across M={eff_m}; "
+                            "do not downgrade FWER-surviving endpoints using generic multiplicity caveats."
+                        ),
+                    })
+                check_drafts["statistics.multiplicity_selection"] = {
+                    "candidate_reason": mult_res["suggested_multiplicity_reason"],
+                    "requires_evidence_verification": True,
+                }
         except Exception:
             pass
 
@@ -318,7 +341,7 @@ def analyze_claim_copilot(
                     seen_pairs.add(key)
                     interaction_pairs.append((a, b))
     # Also auto-detect a clean pair of secondary/exploratory subgroup records sharing metric & CI
-    if not interaction_pairs:
+    if not interaction_pairs and not evidence_only:
         non_prim = [
             r for r in effect_records
             if r.get("endpoint_role") in ("secondary", "exploratory")
@@ -341,6 +364,9 @@ def analyze_claim_copilot(
                 "group_a": {"label": str(a.get("endpoint") or a.get("id")), "estimate": float(a["estimate"]), "ci_low": float(a["ci_low"]), "ci_high": float(a["ci_high"])},
                 "group_b": {"label": str(b.get("endpoint") or b.get("id")), "estimate": float(b["estimate"]), "ci_low": float(b["ci_low"]), "ci_high": float(b["ci_high"])},
             })
+            if evidence_only:
+                interaction_results.append({k: v for k, v in ires.items() if k != "guidance"})
+                continue
             interaction_results.append(ires)
             if ires["sig_vs_nonsig_illusion"]:
                 advisories.append({
@@ -368,7 +394,7 @@ def analyze_claim_copilot(
         probes["interaction_heterogeneity"] = interaction_results
 
     # --- Probe 5: Prediction External Discrimination vs Utility Split ---
-    if ctype == "prediction":
+    if not evidence_only and ctype == "prediction":
         for rec in effect_records:
             if rec.get("endpoint_role") not in PRIMARY_EFFECT_ROLES:
                 continue
@@ -409,7 +435,7 @@ def analyze_claim_copilot(
                     })
 
     # --- Probe 6: Check Ceiling Diff ---
-    cdiff = compute_ceiling_diff(claim, elevel) if include_ceiling_diff else None
+    cdiff = compute_ceiling_diff(claim, elevel) if (include_ceiling_diff and not evidence_only) else None
     if cdiff and not cdiff["can_reach_target"] and cdiff["blocker_count"] > 0:
         sample_blockers = [b["path"] for b in cdiff["missing_for_target"][:4]]
         next_actions.append({
@@ -418,6 +444,13 @@ def analyze_claim_copilot(
             "reason": f"{cdiff['blocker_count']} check(s) currently block {ctype} x {elevel} (e.g., {', '.join(sample_blockers)}).",
             "decision_impact": f"Either supply evidenced checks for blocked paths or narrow to highest currently allowed level ({cdiff['highest_currently_allowed']}).",
         })
+
+    if evidence_only:
+        return {
+            "claim_id": cid,
+            "probes_executed": sorted(probes.keys()),
+            "probes": probes,
+        }
 
     priority_rank = {"high": 0, "medium": 1, "low": 2}
     next_actions.sort(key=lambda item: priority_rank.get(item.get("priority", "low"), 3))
@@ -572,9 +605,12 @@ def build_packet_computable_diagnostics(
     case: dict[str, Any],
     *,
     exec_events: list[dict[str, Any]] | None = None,
+    evidence_only: bool = False,
 ) -> dict[str, Any] | None:
     """Build a blind-safe, de-narrativized quantitative diagnostic summary for review/adjudication packets.
 
+    In `evidence_only=True` (Stage 1), all author claim_type/evidence_level branching and
+    directional advisories are stripped so only neutral numerical probes are emitted.
     Returns None if no claim triggers any computable statistical probe, keeping simple packets minimal.
     """
     claims = case.get("claims") or ()
@@ -587,23 +623,35 @@ def build_packet_computable_diagnostics(
             exec_events=exec_events,
             prior_exploratory_forks=0,
             include_ceiling_diff=False,
+            evidence_only=evidence_only,
         )
         if audit["probes"]:
-            per_claim.append({
-                "claim_id": audit["claim_id"],
-                "probes_executed": audit["probes_executed"],
-                "probes": audit["probes"],
-                "advisories": audit["advisories"],
-                "risk_summary": audit["risk_summary"],
-            })
+            if evidence_only:
+                per_claim.append({
+                    "claim_id": audit["claim_id"],
+                    "probes_executed": audit["probes_executed"],
+                    "probes": audit["probes"],
+                })
+            else:
+                per_claim.append({
+                    "claim_id": audit["claim_id"],
+                    "probes_executed": audit["probes_executed"],
+                    "probes": audit["probes"],
+                    "advisories": audit["advisories"],
+                    "risk_summary": audit["risk_summary"],
+                })
     if not per_claim:
         return None
-    return {
+    diag: dict[str, Any] = {
         "protocol": "computable_copilot_v1",
         "basis": "deterministic_math_from_frozen_effect_records_and_exec_events_only",
         "blind_safe": True,
         "claims": per_claim,
     }
+    if evidence_only:
+        diag["evidence_only"] = True
+        diag["author_framing_stripped"] = True
+    return diag
 
 
 def build_explore_copilot_guidance(doc: dict[str, Any], *, alpha: float = 0.05) -> dict[str, Any]:

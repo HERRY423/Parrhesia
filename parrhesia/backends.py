@@ -77,6 +77,26 @@ def _try_optional_pdf_backends(content: bytes, original_error: ContractError) ->
     return None
 
 
+def _append_page_line_units(
+    units: list[dict[str, Any]],
+    page_index: int,
+    raw_text: str,
+    total_chars: int,
+) -> int:
+    """Split extracted page text into line-level units matching stdlib pdf_reader granularity."""
+    line_index = 0
+    for raw_line in raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        total_chars += len(line)
+        if total_chars > MAX_PDF_CHARS:
+            fail("too_large", "Extracted PDF text exceeds 1,000,000 characters")
+        line_index += 1
+        units.append({"text": line, "location": f"pdf:p{page_index}:L{line_index}"})
+    return total_chars
+
+
 def _extract_with_pymupdf(content: bytes, original_error: ContractError) -> tuple[list[dict[str, Any]], list[str], str]:
     import fitz  # type: ignore[import-not-found]
 
@@ -94,16 +114,14 @@ def _extract_with_pymupdf(content: bytes, original_error: ContractError) -> tupl
         ]
         total_chars = 0
         for page_index, page in enumerate(doc, start=1):
-            text = (page.get_text("text") or "").strip()
-            if not text:
-                continue
-            total_chars += len(text)
-            if total_chars > MAX_PDF_CHARS:
-                fail("too_large", "Extracted PDF text exceeds 1,000,000 characters")
-            units.append({"text": text, "location": f"page:{page_index}"})
+            raw_text = page.get_text("text") or ""
+            prev_len = len(units)
+            total_chars = _append_page_line_units(units, page_index, raw_text, total_chars)
+            if len(units) == prev_len:
+                omitted.append(f"PDF page {page_index} (no extractable text)")
         if not units:
             fail("invalid_source", "PDF contains no extractable text via optional PyMuPDF backend")
-        return units, omitted, "optional_pymupdf"
+        return units, list(dict.fromkeys(omitted)), "optional_pymupdf"
     finally:
         doc.close()
 
@@ -125,13 +143,11 @@ def _extract_with_pypdf(content: bytes, original_error: ContractError) -> tuple[
     ]
     total_chars = 0
     for page_index, page in enumerate(reader.pages, start=1):
-        text = (page.extract_text() or "").strip()
-        if not text:
-            continue
-        total_chars += len(text)
-        if total_chars > MAX_PDF_CHARS:
-            fail("too_large", "Extracted PDF text exceeds 1,000,000 characters")
-        units.append({"text": text, "location": f"page:{page_index}"})
+        raw_text = page.extract_text() or ""
+        prev_len = len(units)
+        total_chars = _append_page_line_units(units, page_index, raw_text, total_chars)
+        if len(units) == prev_len:
+            omitted.append(f"PDF page {page_index} (no extractable text)")
     if not units:
         fail("invalid_source", "PDF contains no extractable text via optional pypdf backend")
-    return units, omitted, "optional_pypdf"
+    return units, list(dict.fromkeys(omitted)), "optional_pypdf"

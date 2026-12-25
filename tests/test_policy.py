@@ -197,7 +197,12 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("不覆盖", integration)
         self.assertIn("未使用该集成", integration)
         self.assertLess(len(outputs[TARGETS["skill"]].encode("utf-8")), 5000)
-        self.assertLess(len(source.encode("utf-8")), 80_000)
+        from parrhesia.policy import SOURCE_BYTE_BUDGET, TARGET_BYTE_BUDGETS, budget_report
+        self.assertLess(len(source.encode("utf-8")), SOURCE_BYTE_BUDGET)
+        report = budget_report(ROOT)
+        self.assertGreater(report["source"]["headroom"], 10_000)
+        for rel, cap in TARGET_BYTE_BUDGETS.items():
+            self.assertLess(report["targets"][rel]["bytes"], cap, f"Policy target {rel} exceeded {cap} B")
 
     def test_skill_references_resolve_inside_distributed_skill_tree(self):
         # Adapters copy the skill tree without the repository templates directory.

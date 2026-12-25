@@ -31,9 +31,11 @@ _CELL_REF_RE = re.compile(r"^([A-Za-z]+)(\d+)$")
 
 
 def _safe_xml_bytes(content: bytes) -> ET.Element:
+    if len(content) > MAX_BINARY_XML_BYTES:
+        fail("too_large", "XLSX uncompressed XML exceeds 8 MiB limit")
     if b"\x00" in content:
         fail("invalid_source", "XML reader accepts UTF-8 only, not NUL-bearing content")
-    upper = content[:4096].upper()
+    upper = content.upper()
     if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
         fail("invalid_source", "XML document types and entities are not supported")
     try:

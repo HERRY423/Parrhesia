@@ -521,11 +521,12 @@ def main(argv: list[str] | None = None) -> int:
                 },
             }
             if args.output:
+                from .storage import materialize_file_atomically, write_exclusive_export
                 out_path = engine._path(args.output)
                 if out_path.exists():
                     raise ValueError(f"Output path already exists and will not be overwritten: {args.output}")
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+                payload_bytes = (json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+                materialize_file_atomically(out_path, payload_bytes, link_fn=os.link, fallback_writer=write_exclusive_export)
                 result["written_path"] = str(out_path)
         elif args.command == "run-isolated":
             from .isolated_runner import run_isolated_subprocess

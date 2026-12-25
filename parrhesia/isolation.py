@@ -95,11 +95,12 @@ def build_evidence_first_dossier(
             "sha256": ev.get("sha256"),
         })
     quantitative_blocks = []
+    _stripped_author_keys = frozenset({"claim_direction", "direction", "beneficial_if", "endpoint_role"})
     for cl in case.get("claims") or ():
         raw_effects = list(cl.get("effect_records") or ())
         if strip_author_direction:
             raw_effects = [
-                {k: v for k, v in rec.items() if k != "claim_direction"} if isinstance(rec, dict) else rec
+                {k: v for k, v in rec.items() if k not in _stripped_author_keys} if isinstance(rec, dict) else rec
                 for rec in raw_effects
             ]
         quantitative_blocks.append({
@@ -253,8 +254,31 @@ def read_runner_key(workspace: str | Path) -> bytes | None:
     return raw[:32] if len(raw) >= 32 else None
 
 
+def submission_content_sha256(role: str, payload: dict[str, Any]) -> str:
+    """Canonical SHA-256 digest of a review or adjudication semantic submission payload."""
+    if role == "adjudication":
+        body: dict[str, Any] = {
+            "role": "adjudication",
+            "adjudicator": payload.get("adjudicator"),
+            "decisions": payload.get("decisions"),
+            "dispositions": payload.get("dispositions"),
+            "unread_evidence_ids": payload.get("unread_evidence_ids"),
+        }
+    else:
+        body = {
+            "role": role,
+            "reviewer": payload.get("reviewer"),
+            "covered_claim_ids": payload.get("covered_claim_ids"),
+            "claim_stances": payload.get("claim_stances"),
+            "findings": payload.get("findings"),
+            "unread_evidence_ids": payload.get("unread_evidence_ids"),
+            "review_status": payload.get("review_status", "complete"),
+        }
+    return hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest()
+
+
 def compute_runner_seal(key: bytes, receipt_fields: dict[str, Any]) -> str:
-    """Compute workspace-local HMAC-SHA256 seal binding an isolated subprocess receipt."""
+    """Compute workspace-local HMAC-SHA256 seal binding an isolated subprocess receipt and submission."""
     sealed_payload: dict[str, Any] = {
         "runner": receipt_fields.get("runner"),
         "packet_nonce": receipt_fields.get("packet_nonce"),
@@ -268,6 +292,8 @@ def compute_runner_seal(key: bytes, receipt_fields: dict[str, Any]) -> str:
         "exit_status": receipt_fields.get("exit_status"),
     }
     for opt_key in (
+        "submission_sha256",
+        "model_route",
         "two_stage_blind",
         "stage1_estimate_sha256",
         "stage1_transcript_sha256",
@@ -295,10 +321,11 @@ def validate_isolation_receipt(
     expected_input_digest: str,
     expected_role: str,
     expected_packet_sha256: str | None = None,
+    expected_submission_sha256: str | None = None,
     workspace: str | Path | None = None,
     label: str = "isolation_receipt",
 ) -> dict[str, Any]:
-    """Validate an optional runner-generated isolation receipt (nonce, packet SHA-256, and optional HMAC seal)."""
+    """Validate an optional runner-generated isolation receipt (nonce, packet SHA-256, submission binding, and optional HMAC seal)."""
     rec = obj(receipt, label)
     required = {
         "runner",
@@ -310,6 +337,7 @@ def validate_isolation_receipt(
     }
     allowed = required | {
         "transcript_sha256",
+        "submission_sha256",
         "model_route",
         "env_scrubbed",
         "isolated_cwd",
@@ -349,6 +377,14 @@ def validate_isolation_receipt(
     }
     if "transcript_sha256" in rec:
         out["transcript_sha256"] = _check_hex64(rec["transcript_sha256"], f"{label}.transcript_sha256")
+    if "submission_sha256" in rec:
+        sub_sha = _check_hex64(rec["submission_sha256"], f"{label}.submission_sha256", code="invalid_isolation_receipt")
+        if expected_submission_sha256 is not None and sub_sha != expected_submission_sha256:
+            fail(
+                "invalid_isolation_receipt",
+                f"{label}.submission_sha256 does not match the submitted payload; sealed child outputs cannot be swapped",
+            )
+        out["submission_sha256"] = sub_sha
     if "model_route" in rec:
         out["model_route"] = string(rec["model_route"], f"{label}.model_route", maximum=200)
     for bkey in ("env_scrubbed", "isolated_cwd", "two_stage_blind", "workspace_untouched"):
@@ -376,6 +412,11 @@ def validate_isolation_receipt(
         seal = string(rec["runner_seal"], f"{label}.runner_seal", maximum=64)
         if len(seal) != 64 or any(c not in _HEX64_CHARS for c in seal):
             fail("invalid_isolation_receipt", f"{label}.runner_seal must be a 64-char lowercase hex HMAC-SHA256")
+        if expected_submission_sha256 is not None and "submission_sha256" not in out:
+            fail(
+                "invalid_isolation_receipt",
+                f"{label}.runner_seal requires submission_sha256 bound to the child submission payload",
+            )
         if workspace is None or not verify_runner_seal(workspace, out, seal):
             fail("invalid_isolation_receipt", f"{label}.runner_seal failed workspace HMAC verification")
         out["runner_seal"] = seal
@@ -421,12 +462,15 @@ def compute_isolation_grade(
                         "appdata_xdg_sandboxed",
                         "hmac_runner_seal_verified",
                     ]
+                    if receipt.get("submission_sha256"):
+                        enforced.append("submission_sha256_bound")
                     if ws_untouched is True:
                         enforced.append("workspace_snapshot_unchanged")
                     if two_stage_ok:
                         enforced.append("two_stage_evidence_only_commit")
                     if os_sbx in ("bwrap", "sandbox-exec"):
                         enforced.append(f"os_sandbox_{os_sbx}")
+                        enforced.append("parrhesia_state_read_masked")
                     not_enforced = []
                     if os_sbx not in ("bwrap", "sandbox-exec"):
                         not_enforced.append("no_kernel_fs_or_network_namespace")
@@ -448,6 +492,8 @@ def compute_isolation_grade(
                     "parent_history_zero",
                     "memory_disabled",
                 ]
+                if receipt.get("submission_sha256"):
+                    enforced.append("submission_sha256_bound")
                 if receipt.get("env_scrubbed") is True:
                     enforced.append("env_scrubbed")
                 if receipt.get("isolated_cwd") is True:

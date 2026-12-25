@@ -16,6 +16,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,7 @@ from .isolation import (
     compute_runner_seal,
     ensure_runner_key,
     packet_content_sha256,
+    submission_content_sha256,
     validate_stage1_estimates,
 )
 from .storage import canonical_json, utc_now
@@ -94,6 +96,8 @@ _RESERVED_RUNNER_ENV_KEYS = frozenset({
     "PYTHONUSERBASE",
 })
 _RESERVED_RUNNER_ENV_KEYS_UPPER = frozenset(k.upper() for k in _RESERVED_RUNNER_ENV_KEYS)
+_WORKSPACE_SNAPSHOT_SKIP_DIRS = frozenset({".parrhesia", ".git", "__pycache__", ".venv", "venv", "node_modules"})
+_MAX_WORKSPACE_SNAPSHOT_FILES = 5000
 
 
 def build_scrubbed_env(
@@ -157,6 +161,7 @@ def build_scrubbed_env(
     env["XDG_STATE_HOME"] = str(xdg_state)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
 
     if offline_env:
         for pkey in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
@@ -190,9 +195,27 @@ def build_scrubbed_env(
     return env
 
 
+def _probe_bwrap_usable(bwrap_path: str) -> bool:
+    """Verify bwrap can create an unprivileged mount/user namespace on this kernel/AppArmor profile."""
+    true_bin = shutil.which("true") or "/bin/true"
+    try:
+        probe = subprocess.run(
+            [bwrap_path, "--ro-bind", "/", "/", "--", true_bin],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        return probe.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _detect_os_sandbox_backend() -> str | None:
     if sys.platform.startswith("linux"):
-        return "bwrap" if shutil.which("bwrap") else None
+        bwrap_path = shutil.which("bwrap")
+        if bwrap_path and _probe_bwrap_usable(bwrap_path):
+            return "bwrap"
+        return None
     if sys.platform == "darwin":
         return "sandbox-exec" if shutil.which("sandbox-exec") else None
     return None
@@ -206,7 +229,7 @@ def _resolve_os_sandbox(sandbox_mode: str) -> str:
     if backend is None:
         fail(
             "sandbox_unavailable",
-            f"sandbox_mode='strict_os' requires 'bwrap' (Linux) or 'sandbox-exec' (macOS), which is unavailable on {sys.platform}",
+            f"sandbox_mode='strict_os' requires a usable 'bwrap' (Linux with unprivileged userns) or 'sandbox-exec' (macOS), which is unavailable on {sys.platform}",
         )
     return backend
 
@@ -217,9 +240,11 @@ def _wrap_os_sandbox_cmd(
     sandbox_dir: Path,
     backend: str,
     offline_env: bool,
+    workspace: Path | None = None,
 ) -> list[str]:
     if backend == "none":
         return list(cmd)
+    parrhesia_state_dir = (workspace.resolve() / ".parrhesia") if workspace is not None else None
     if backend == "bwrap":
         wrapped = [
             "bwrap",
@@ -227,9 +252,14 @@ def _wrap_os_sandbox_cmd(
             "--dev", "/dev",
             "--proc", "/proc",
             "--bind", str(sandbox_dir), str(sandbox_dir),
+        ]
+        if parrhesia_state_dir is not None:
+            # Mask .parrhesia/ (runner.key + state.sqlite3) with an empty tmpfs so same-UID child cannot read it.
+            wrapped.extend(["--tmpfs", str(parrhesia_state_dir)])
+        wrapped.extend([
             "--chdir", str(sandbox_dir),
             "--die-with-parent",
-        ]
+        ])
         if offline_env:
             wrapped.append("--unshare-net")
         wrapped.append("--")
@@ -238,10 +268,15 @@ def _wrap_os_sandbox_cmd(
     if backend == "sandbox-exec":
         s_path = str(sandbox_dir.resolve()).replace("\\", "\\\\").replace('"', '\\"')
         net_rule = "(deny network*)\n" if offline_env else ""
+        read_mask_rule = ""
+        if parrhesia_state_dir is not None:
+            p_path = str(parrhesia_state_dir).replace("\\", "\\\\").replace('"', '\\"')
+            read_mask_rule = f'(deny file-read* (subpath "{p_path}"))\n'
         profile = (
             "(version 1)\n"
             "(allow default)\n"
             f"{net_rule}"
+            f"{read_mask_rule}"
             "(deny file-write*)\n"
             f'(allow file-write* (subpath "{s_path}"))\n'
             '(allow file-write* (literal "/dev/null"))\n'
@@ -250,21 +285,88 @@ def _wrap_os_sandbox_cmd(
     fail("sandbox_unavailable", f"Unsupported OS sandbox backend: {backend}")
 
 
-def _snapshot_workspace_state(workspace: Path | None) -> dict[str, tuple[bool, int | None, str | None]] | None:
+def _snapshot_workspace_state(workspace: Path | None) -> dict[str, tuple[Any, ...]] | None:
     if workspace is None:
         return None
-    state_dir = workspace.resolve() / ".parrhesia"
-    snap: dict[str, tuple[bool, int | None, str | None]] = {}
+    ws_root = workspace.resolve()
+    state_dir = ws_root / ".parrhesia"
+    snap: dict[str, tuple[Any, ...]] = {}
     for rel in ("state.sqlite3", "state.sqlite3-wal", "runner.key"):
         fpath = state_dir / rel
         if fpath.is_symlink():
-            snap[rel] = (True, -1, None)
+            snap[f".parrhesia/{rel}"] = ("symlink",)
         elif fpath.is_file():
             raw = fpath.read_bytes()
-            snap[rel] = (True, len(raw), hashlib.sha256(raw).hexdigest())
+            snap[f".parrhesia/{rel}"] = ("file", len(raw), hashlib.sha256(raw).hexdigest())
         else:
-            snap[rel] = (False, None, None)
+            snap[f".parrhesia/{rel}"] = ("missing",)
+    # Also track non-ignored workspace tree files so writes outside .parrhesia/ are caught in standard mode.
+    tracked = 0
+    for dirpath, dirnames, filenames in os.walk(ws_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _WORKSPACE_SNAPSHOT_SKIP_DIRS)
+        cur = Path(dirpath)
+        for fname in sorted(filenames):
+            if tracked >= _MAX_WORKSPACE_SNAPSHOT_FILES:
+                snap["__workspace_scan_capped__"] = ("capped", _MAX_WORKSPACE_SNAPSHOT_FILES)
+                return snap
+            fpath = cur / fname
+            rel_key = fpath.relative_to(ws_root).as_posix()
+            try:
+                if fpath.is_symlink():
+                    snap[rel_key] = ("symlink", os.readlink(fpath))
+                else:
+                    st = fpath.stat()
+                    snap[rel_key] = ("stat", st.st_size, st.st_mtime_ns)
+            except OSError:
+                snap[rel_key] = ("unreadable",)
+            tracked += 1
     return snap
+
+
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate the child and any grandchild processes in its isolated process group."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _has_minimal_submission_shape(role: str, payload: dict[str, Any]) -> tuple[bool, str]:
+    if not isinstance(payload, dict):
+        return False, "Isolated child stdout JSON must be an object"
+    if role == "adjudication":
+        if not isinstance(payload.get("adjudicator"), dict):
+            return False, "Adjudication child output is missing required 'adjudicator' object"
+        if not isinstance(payload.get("decisions"), list) or not payload["decisions"]:
+            return False, "Adjudication child output is missing non-empty 'decisions' list"
+        if not isinstance(payload.get("dispositions"), list):
+            return False, "Adjudication child output is missing required 'dispositions' list"
+        return True, ""
+    if not isinstance(payload.get("reviewer"), dict):
+        return False, "Review child output is missing required 'reviewer' object"
+    if not isinstance(payload.get("covered_claim_ids"), list) or not payload["covered_claim_ids"]:
+        return False, "Review child output is missing non-empty 'covered_claim_ids' list"
+    if not isinstance(payload.get("findings"), list):
+        return False, "Review child output is missing required 'findings' list"
+    return True, ""
 
 
 def _cleanup_sandbox_dir(sandbox_dir: Path) -> None:
@@ -394,7 +496,13 @@ def _execute_role_sandbox(
             stage1_estimates_path=s1_est_path,
             stage1_estimate_sha256=stage1_estimate_sha256,
         )
-        run_cmd = _wrap_os_sandbox_cmd(list(cmd), sandbox_dir=sandbox_dir, backend=backend, offline_env=offline_env)
+        run_cmd = _wrap_os_sandbox_cmd(
+            list(cmd),
+            sandbox_dir=sandbox_dir,
+            backend=backend,
+            offline_env=offline_env,
+            workspace=workspace,
+        )
         ws_before = _snapshot_workspace_state(workspace)
         popen_kwargs: dict[str, Any] = {
             "close_fds": True,
@@ -405,35 +513,15 @@ def _execute_role_sandbox(
             popen_kwargs["start_new_session"] = True
 
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 run_cmd,
-                input=packet_bytes,
-                capture_output=True,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 cwd=str(sandbox_dir),
                 env=scrubbed_env,
-                timeout=timeout,
-                check=False,
                 **popen_kwargs,
             )
-        except subprocess.TimeoutExpired as exc:
-            ended_at = utc_now()
-            out_b = exc.stdout if isinstance(exc.stdout, bytes) else (exc.stdout or "").encode("utf-8")
-            err_b = exc.stderr if isinstance(exc.stderr, bytes) else (exc.stderr or "").encode("utf-8")
-            transcript_sha = hashlib.sha256(out_b + b"\n---STDERR---\n" + err_b).hexdigest()
-            return {
-                "case_id": case_id,
-                "role": role,
-                "packet_stage": packet_stage,
-                "termination_status": "timed_out",
-                "exit_status": None,
-                "started_at": started_at,
-                "ended_at": ended_at,
-                "transcript_sha256": transcript_sha,
-                "os_sandbox": backend,
-                "submitted": False,
-                "error": "timed_out",
-                "message": f"Isolated child command timed out after {timeout:g}s",
-            }
         except OSError as exc:
             ended_at = utc_now()
             return {
@@ -450,9 +538,36 @@ def _execute_role_sandbox(
                 "message": f"Failed to start isolated child command: {exc}",
             }
 
+        try:
+            stdout_b, stderr_b = proc.communicate(input=packet_bytes, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            _kill_process_tree(proc)
+            try:
+                out_tail, err_tail = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                out_tail, err_tail = b"", b""
+            ended_at = utc_now()
+            out_b = (exc.stdout if isinstance(exc.stdout, bytes) else (exc.stdout or "").encode("utf-8")) + (out_tail or b"")
+            err_b = (exc.stderr if isinstance(exc.stderr, bytes) else (exc.stderr or "").encode("utf-8")) + (err_tail or b"")
+            transcript_sha = hashlib.sha256(out_b + b"\n---STDERR---\n" + err_b).hexdigest()
+            return {
+                "case_id": case_id,
+                "role": role,
+                "packet_stage": packet_stage,
+                "termination_status": "timed_out",
+                "exit_status": None,
+                "started_at": started_at,
+                "ended_at": ended_at,
+                "transcript_sha256": transcript_sha,
+                "os_sandbox": backend,
+                "submitted": False,
+                "error": "timed_out",
+                "message": f"Isolated child command timed out after {timeout:g}s",
+            }
+
         ended_at = utc_now()
-        stdout_b = proc.stdout or b""
-        stderr_b = proc.stderr or b""
+        stdout_b = stdout_b or b""
+        stderr_b = stderr_b or b""
         transcript_sha = hashlib.sha256(stdout_b + b"\n---STDERR---\n" + stderr_b).hexdigest()
         stdout_text = stdout_b.decode("utf-8", errors="replace")
         stderr_text = stderr_b.decode("utf-8", errors="replace")
@@ -475,7 +590,7 @@ def _execute_role_sandbox(
                     "os_sandbox": backend,
                     "submitted": False,
                     "error": "sandbox_boundary_violation",
-                    "message": "Workspace critical state (.parrhesia/state.sqlite3, -wal, or runner.key) was modified during isolated child execution.",
+                    "message": "Workspace state (.parrhesia/ or project files) was modified during isolated child execution.",
                 }
 
         for staged_file, expected_bytes in staged_expected:
@@ -540,6 +655,26 @@ def _execute_role_sandbox(
                 out_s1["sandbox_dir"] = str(sandbox_dir)
             return out_s1
 
+        shape_ok, shape_err = _has_minimal_submission_shape(role, raw_output)
+        if not shape_ok:
+            return {
+                "case_id": case_id,
+                "role": role,
+                "packet_stage": packet_stage,
+                "termination_status": "invalid_output",
+                "exit_status": 0,
+                "started_at": started_at,
+                "ended_at": ended_at,
+                "packet_sha256": pkt_sha,
+                "packet_nonce": pkt_nonce,
+                "transcript_sha256": transcript_sha,
+                "os_sandbox": backend,
+                "workspace_untouched": ws_untouched,
+                "submitted": False,
+                "error": "invalid_child_submission",
+                "message": shape_err,
+            }
+
         submission = raw_output
         # Bind immutable frozen packet identifiers so the child cannot redirect submissions.
         submission["case_id"] = case_id
@@ -550,6 +685,7 @@ def _execute_role_sandbox(
             submission["role"] = role
             submission["packet_id"] = packet["packet_id"]
 
+        sub_sha = submission_content_sha256(role, submission)
         receipt_core: dict[str, Any] = {
             "runner": runner_name,
             "packet_nonce": pkt_nonce,
@@ -558,6 +694,7 @@ def _execute_role_sandbox(
             "memory_enabled": False,
             "tool_profile": expected_profile,
             "transcript_sha256": transcript_sha,
+            "submission_sha256": sub_sha,
             "env_scrubbed": True,
             "isolated_cwd": True,
             "exit_status": int(proc.returncode),
@@ -584,6 +721,7 @@ def _execute_role_sandbox(
             "packet_sha256": pkt_sha,
             "packet_nonce": pkt_nonce,
             "transcript_sha256": transcript_sha,
+            "submission_sha256": sub_sha,
             "env_scrubbed": True,
             "isolated_cwd": True,
             "os_sandbox": backend,
@@ -770,6 +908,12 @@ def run_isolated_subprocess(
         except ContractError as exc:
             result["submitted"] = False
             result["submission_error"] = exc.as_dict()
+            # Never leave a reusable HMAC seal on a rejected auto-submission.
+            if isinstance(result.get("isolation_receipt"), dict):
+                result["isolation_receipt"].pop("runner_seal", None)
+            sub_payload = result.get("submission_payload")
+            if isinstance(sub_payload, dict) and isinstance(sub_payload.get("isolation_receipt"), dict):
+                sub_payload["isolation_receipt"].pop("runner_seal", None)
     return result
 
 

@@ -474,7 +474,15 @@ def synthesize_claim_lineage(
 
                 reg_ids, dois = _extract_cohort_identifiers(case, clm, rec, lineage_eids)
                 cohort_id_norm = _normalize_cohort_id(rec.get("cohort_id"))
-                _, quote_shingles = _semantic_shingles(_quote_text_for_record(case, rec))
+                quote_text = _quote_text_for_record(case, rec)
+                _, quote_shingles = _semantic_shingles(quote_text)
+                by_eid_case = {e.get("evidence_id"): e for e in (case.get("evidence") or ()) if isinstance(e, dict)}
+                bound_ev = by_eid_case.get(rec.get("evidence_id")) or {}
+                anchor_signature = (
+                    _scope_text(str(bound_ev.get("location") or "")),
+                    _scope_text(quote_text),
+                    str(rec.get("id") or "") if not quote_text else "",
+                )
 
                 key = (metric, scale, endpoint, rec["endpoint_role"], rec.get("scale", "unit"), null_val,
                        claim_type, scope, rec.get("beneficial_if", ""))
@@ -486,6 +494,7 @@ def synthesize_claim_lineage(
                     "ancestor_hashes": sorted(ancestor_hashes),
                     "evidence_hashes": sorted(ev_hashes),
                     "cohort_id": cohort_id_norm,
+                    "anchor_signature": anchor_signature,
                     "registry_ids": sorted(reg_ids),
                     "source_dois": sorted(dois),
                     "quote_shingles": quote_shingles,
@@ -502,54 +511,36 @@ def synthesize_claim_lineage(
                     "null_value": null_val,
                 })
 
+    def _distinct_cohort_exempts(cur_study: dict[str, Any], prior_study: dict[str, Any]) -> bool:
+        c_cur = cur_study.get("cohort_id")
+        c_prev = prior_study.get("cohort_id")
+        if c_cur is None or c_prev is None or c_cur == c_prev:
+            return False
+        # Require non-identical source anchor (quote/location) so a duplicate row cannot bypass via renamed cohort_id.
+        return cur_study.get("anchor_signature") != prior_study.get("anchor_signature")
+
     metric_syntheses: list[dict[str, Any]] = []
     pooled_by_case = defaultdict(lambda: defaultdict(list))
     compatible_records = defaultdict(lambda: defaultdict(set))
     suspected_cohort_overlaps: list[dict[str, Any]] = []
+    shared_artifact_distinct_cohorts: list[dict[str, Any]] = []
     seen_suspect_pairs: set[tuple[str, str, str, str]] = set()
     for (metric, scale, _, role, reported_scale, null_val, claim_type, scope, _), candidates in sorted(grouped_studies.items()):
         for linked in _linked_groups(candidates, graph):
             studies: list[dict[str, Any]] = []
             included_studies_raw: list[dict[str, Any]] = []
-            seen_cases: set[str] = set()
-            seen_direct_hashes: dict[str, str] = {}
-            seen_all_hashes: dict[str, str] = {}
+            seen_cases: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            seen_direct_hashes: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            seen_all_hashes: dict[str, list[dict[str, Any]]] = defaultdict(list)
             seen_cohorts: dict[str, str] = {}
             seen_registries: dict[str, dict[str, Any]] = {}
             seen_dois: dict[str, dict[str, Any]] = {}
 
             for study in linked:
                 cid = study["case_id"]
-                omitted_base = {k: study[k] for k in ("case_id", "claim_id", "record_id")}
-                if cid in seen_cases:
-                    excluded_non_independent.append({
-                        **omitted_base,
-                        "overlap_mechanism": "same_case",
-                        "reason": "A compatible comparison already has a primary observation from this case.",
-                    })
-                    continue
-
-                direct_hit = next((seen_direct_hashes[h] for h in study["direct_hashes"] if h in seen_direct_hashes), None)
-                if direct_hit is not None:
-                    excluded_non_independent.append({
-                        **omitted_base,
-                        "overlapping_prior_case_id": direct_hit,
-                        "overlap_mechanism": "direct_evidence_sha256",
-                        "reason": "Evidence snapshot SHA-256 duplicates an included observation.",
-                    })
-                    continue
-
-                anc_hit = next((seen_all_hashes[h] for h in study["evidence_hashes"] if h in seen_all_hashes), None)
-                if anc_hit is not None:
-                    excluded_non_independent.append({
-                        **omitted_base,
-                        "overlapping_prior_case_id": anc_hit,
-                        "overlap_mechanism": "ancestor_evidence_sha256",
-                        "reason": "Derived evidence traces via derived_from_evidence_ids to an ancestor SHA-256 shared with an included observation.",
-                    })
-                    continue
-
                 cur_cohort = study.get("cohort_id")
+                omitted_base = {k: study[k] for k in ("case_id", "claim_id", "record_id")}
+
                 if cur_cohort is not None and cur_cohort in seen_cohorts:
                     excluded_non_independent.append({
                         **omitted_base,
@@ -557,6 +548,54 @@ def synthesize_claim_lineage(
                         "overlap_mechanism": "explicit_cohort_id",
                         "cohort_identifier": cur_cohort,
                         "reason": f"Explicit cohort_id '{cur_cohort}' duplicates an included cohort observation.",
+                    })
+                    continue
+
+                same_case_priors = seen_cases.get(cid) or []
+                same_case_blocker = next((p for p in same_case_priors if not _distinct_cohort_exempts(study, p)), None)
+                if same_case_blocker is not None:
+                    excluded_non_independent.append({
+                        **omitted_base,
+                        "overlap_mechanism": "same_case",
+                        "reason": "A compatible comparison already has a primary observation from this case.",
+                    })
+                    continue
+
+                direct_blocker: dict[str, Any] | None = None
+                direct_exempt_prior: dict[str, Any] | None = None
+                for h in study["direct_hashes"]:
+                    for prior_s in seen_direct_hashes.get(h, ()):
+                        if not _distinct_cohort_exempts(study, prior_s):
+                            direct_blocker = prior_s
+                            break
+                        direct_exempt_prior = prior_s
+                    if direct_blocker is not None:
+                        break
+                if direct_blocker is not None:
+                    excluded_non_independent.append({
+                        **omitted_base,
+                        "overlapping_prior_case_id": direct_blocker["case_id"],
+                        "overlap_mechanism": "direct_evidence_sha256",
+                        "reason": "Evidence snapshot SHA-256 duplicates an included observation.",
+                    })
+                    continue
+
+                anc_blocker: dict[str, Any] | None = None
+                anc_exempt_prior: dict[str, Any] | None = None
+                for h in study["evidence_hashes"]:
+                    for prior_s in seen_all_hashes.get(h, ()):
+                        if not _distinct_cohort_exempts(study, prior_s):
+                            anc_blocker = prior_s
+                            break
+                        anc_exempt_prior = prior_s
+                    if anc_blocker is not None:
+                        break
+                if anc_blocker is not None:
+                    excluded_non_independent.append({
+                        **omitted_base,
+                        "overlapping_prior_case_id": anc_blocker["case_id"],
+                        "overlap_mechanism": "ancestor_evidence_sha256",
+                        "reason": "Derived evidence traces via derived_from_evidence_ids to an ancestor SHA-256 shared with an included observation.",
                     })
                     continue
 
@@ -588,6 +627,16 @@ def synthesize_claim_lineage(
                         })
                         continue
 
+                exempt_prior = direct_exempt_prior or anc_exempt_prior or (same_case_priors[0] if same_case_priors else None)
+                if exempt_prior is not None:
+                    shared_artifact_distinct_cohorts.append({
+                        **omitted_base,
+                        "cohort_id": cur_cohort,
+                        "shared_with_case_id": exempt_prior["case_id"],
+                        "shared_with_cohort_id": exempt_prior.get("cohort_id"),
+                        "basis": "distinct_explicit_cohort_id_and_source_anchor",
+                    })
+
                 for prior_study in included_studies_raw:
                     suspect = _check_suspected_cohort_overlap(study, prior_study)
                     if suspect is not None:
@@ -597,12 +646,12 @@ def synthesize_claim_lineage(
                             suspected_cohort_overlaps.append(suspect)
 
                 included_studies_raw.append(study)
-                studies.append({k: v for k, v in study.items() if k != "quote_shingles"})
-                seen_cases.add(cid)
+                studies.append({k: v for k, v in study.items() if k not in ("quote_shingles", "anchor_signature")})
+                seen_cases[cid].append(study)
                 for h in study["direct_hashes"]:
-                    seen_direct_hashes.setdefault(h, cid)
+                    seen_direct_hashes[h].append(study)
                 for h in study["evidence_hashes"]:
-                    seen_all_hashes.setdefault(h, cid)
+                    seen_all_hashes[h].append(study)
                 if cur_cohort is not None:
                     seen_cohorts.setdefault(cur_cohort, cid)
                 for tok in study["registry_ids"]:
@@ -665,18 +714,50 @@ def synthesize_claim_lineage(
                     pooled_by_case[study["case_id"]][study["claim_id"]].append(pooled)
             metric_syntheses.append(cs)
 
-    # Evaluate ancestor reversal triggers against downstream effective cases AND the living pooled estimate.
+    # Evaluate ancestor reversal triggers against lineage-DAG descendants AND the living pooled estimate.
     effective_cases = [c for c in scoped_cases if adjudication_is_effective(c)]
+    eff_by_id = {c["case_id"]: c for c in effective_cases}
+    children_by_case: dict[str, list[str]] = defaultdict(list)
+    for c in scoped_cases:
+        cid = c["case_id"]
+        parents_set: set[str] = set()
+        for pid in c.get("prior_case_ids") or ():
+            if isinstance(pid, str) and pid != cid:
+                parents_set.add(pid)
+        sup = c.get("supersedes_case_id")
+        if isinstance(sup, str) and sup != cid:
+            parents_set.add(sup)
+        for clm in c.get("claims") or ():
+            for lnk in clm.get("prior_claim_links") or ():
+                pid = lnk.get("prior_case_id") if isinstance(lnk, dict) else None
+                if isinstance(pid, str) and pid != cid:
+                    parents_set.add(pid)
+        for pid in sorted(parents_set):
+            children_by_case[pid].append(cid)
+
+    def _descendant_effective_cases(ancestor_cid: str) -> list[dict[str, Any]]:
+        visited: set[str] = set()
+        order: list[str] = []
+        queue = list(children_by_case.get(ancestor_cid, ()))
+        while queue:
+            cur = queue.pop(0)
+            if cur in visited or cur == ancestor_cid:
+                continue
+            visited.add(cur)
+            order.append(cur)
+            queue.extend(children_by_case.get(cur, ()))
+        return [eff_by_id[cid] for cid in order if cid in eff_by_id]
+
     triggered_ancestors: list[dict[str, Any]] = []
     seen_fired_keys: set[tuple[str, str, str, str]] = set()
-    for idx, anc in enumerate(effective_cases):
+    for anc in effective_cases:
         has_trigs = any(
             collect_claim_triggers(cl, next((d for d in ((anc.get("adjudication") or {}).get("decisions") or ()) if d.get("claim_id") == cl["id"]), None))
             for cl in (anc.get("claims") or ())
         )
         if not has_trigs:
             continue
-        downstream_eff = [d for d in effective_cases[idx + 1:] if anc["case_id"] in (d.get("prior_case_ids") or ()) or d.get("supersedes_case_id") == anc["case_id"]]
+        downstream_eff = _descendant_effective_cases(anc["case_id"])
         for ds in downstream_eff:
             scoped_records = {
                 cl["id"]: compatible_records.get(f"{anc['case_id']}:{cl['id']}", {}).get(ds["case_id"], set())
@@ -791,7 +872,10 @@ def synthesize_claim_lineage(
         and len({s.get("cohort_id") for s in ms["studies"]}) == len(ms["studies"])
         for ms in pooled_groups
     ):
-        independence_basis = "declared_comparison_links_lineage_hashes_and_explicit_distinct_cohort_ids_verified"
+        if shared_artifact_distinct_cohorts:
+            independence_basis = "declared_comparison_links_lineage_hashes_and_shared_artifact_distinct_cohorts_verified"
+        else:
+            independence_basis = "declared_comparison_links_lineage_hashes_and_explicit_distinct_cohort_ids_verified"
     else:
         independence_basis = "declared_comparison_links_lineage_hashes_and_registry_doi_screened; unlabelled_subcohort_overlap_not_proven_absent"
 
@@ -814,6 +898,8 @@ def synthesize_claim_lineage(
             "excluded_synthetic": excluded_synthetic,
             "excluded_non_independent_count": len(excluded_non_independent),
             "excluded_non_independent": excluded_non_independent,
+            "shared_artifact_distinct_cohort_count": len(shared_artifact_distinct_cohorts),
+            "shared_artifact_distinct_cohorts": shared_artifact_distinct_cohorts,
             "suspected_cohort_overlap_count": len(suspected_cohort_overlaps),
             "suspected_cohort_overlaps": suspected_cohort_overlaps,
         },
